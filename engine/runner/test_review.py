@@ -2294,6 +2294,68 @@ class FixtureReplyFeedbackTests(unittest.TestCase):
             with self.subTest(result=result):
                 self.assertIn("could not be accepted", self.feedback(result))
 
+    def test_known_source_location_quotation_or_section_can_be_rechecked(self):
+        mutations = [
+            lambda result: result["checks"][0].update(case_quote="not original text"),
+            lambda result: result["checks"][0].update(rule_quote="not the supplied rule"),
+            lambda result: result["checks"][0].update(case_line=0),
+            lambda result: result["checks"][0].update(case_line=len(CASE.splitlines()) + 1),
+            lambda result: result["checks"][0].update(rule_line=0),
+            lambda result: result["checks"][0].update(rule_line=2),
+            lambda result: result["checks"][0].update(case_line=1, case_quote=CASE.splitlines()[0]),
+        ]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(index=index):
+                first = self.result()
+                mutate(first)
+                original = json.dumps(first, sort_keys=True)
+                with self.assertRaises(self.runner.Incomplete):
+                    self.runner.validate_fixture(first, self.snapshot, self.path,
+                                                 self.document, self.rules, self.expected)
+                feedback = self.feedback(first)
+                self.assertIn("Original-source validation rejected", feedback)
+                self.assertIn("paired with its original fixture section", feedback)
+                self.assertIn("does not require matched", feedback)
+                self.assertLess(len(feedback), 8000)
+                self.assertEqual(json.dumps(first, sort_keys=True), original)
+
+    def test_observed_rule_quote_omission_can_be_rechecked_without_changing_first_reply(self):
+        self.rules = {"rules.md": {"text": "责任已明确移交且没有其他新增信息时，说明接手方负责后，再说明移交方不再负责，也是重复；换主语或换措辞不会增加规则信息。\n"}}
+        final = self.result()
+        first = json.loads(json.dumps(final))
+        first["checks"][0]["rule_quote"] = first["checks"][0]["rule_quote"].replace("负责后，再说明", "负责，再说明")
+        original = json.dumps(first, sort_keys=True)
+        model = self.model(first, final)
+        self.assertEqual(self.run_fixture(model), final)
+        self.assertEqual(model.calls, 1)
+        self.assertIn("original-source quotation", model.feedback)
+        self.assertEqual(json.dumps(first, sort_keys=True), original)
+        self.assertEqual(json.loads((self.directory / "fixture-0001/validated.json").read_text()), final)
+
+    def test_unselected_rule_paths_do_not_get_citation_feedback(self):
+        unknown = self.result()
+        unknown["checks"][0]["rule_path"] = "not-selected.md"
+        later_unknown = self.result()
+        later_unknown["checks"][0]["case_quote"] = "not original text"
+        later_unknown["checks"][-1]["rule_path"] = "not-selected.md"
+        for result in (unknown, later_unknown):
+            with self.subTest(result=result):
+                self.assertIsNone(self.feedback(result))
+                with self.assertRaises(self.runner.Incomplete):
+                    self.runner.validate_fixture(result, self.snapshot, self.path,
+                                                 self.document, self.rules, self.expected)
+
+    def test_quotation_feedback_preserves_a_valid_mismatch(self):
+        final = self.result()
+        final["status"] = "mismatched"
+        final["checks"][0]["matches"] = False
+        first = json.loads(json.dumps(final))
+        first["checks"][0]["rule_quote"] = "not the supplied rule"
+        model = self.model(first, final)
+        self.assertEqual(self.run_fixture(model), final)
+        self.assertIn("does not require matched", model.feedback)
+        self.assertFalse(final["checks"][0]["matches"])
+
     def test_valid_mismatch_and_explicit_incomplete_are_not_retried(self):
         mismatch = self.result()
         mismatch["status"] = "mismatched"
@@ -2307,13 +2369,11 @@ class FixtureReplyFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(self.runner.Incomplete, "supplied evidence is insufficient"):
             self.runner.validate_fixture(incomplete, self.snapshot, self.path, self.document, self.rules, self.expected)
 
-    def test_wrong_identity_bad_evidence_or_inconsistent_status_are_not_repaired(self):
+    def test_wrong_identity_unselected_rule_or_inconsistent_status_are_not_repaired(self):
         mutations = [
             lambda result: result.update(snapshot_id="another-snapshot"),
             lambda result: result.update(case_path="another-case.md"),
-            lambda result: result["checks"][0].update(case_quote="not original text"),
             lambda result: result["checks"][0].update(rule_path="not-selected.md"),
-            lambda result: result["checks"][0].update(case_line=1, case_quote=CASE.splitlines()[0]),
             lambda result: result["checks"][0].update(matches=False),
         ]
         for index, mutate in enumerate(mutations):
@@ -2330,6 +2390,27 @@ class FixtureReplyFeedbackTests(unittest.TestCase):
                 bad_final["checks"][0]["case_quote"] = "not an original quotation"
             with self.subTest(final=bad_final):
                 model = self.model(self.duplicate_result(), bad_final)
+                with self.assertRaises(self.runner.Incomplete):
+                    self.run_fixture(model)
+                self.assertEqual(model.calls, 1)
+                self.assertIsNotNone(model.feedback)
+                self.assertFalse((self.directory / "fixture-0001/validated.json").exists())
+
+    def test_citation_feedback_does_not_accept_a_second_invalid_answer(self):
+        mutations = [
+            lambda result: result["checks"][0].update(rule_quote="still not the supplied rule"),
+            lambda result: result["checks"][0].update(case_line=1, case_quote=CASE.splitlines()[0]),
+            lambda result: result["checks"][0].update(rule_path="not-selected.md"),
+            lambda result: result["checks"][0].update(matches=False),
+            lambda result: result["checks"].pop(),
+        ]
+        for index, mutate in enumerate(mutations):
+            with self.subTest(index=index):
+                first = self.result()
+                first["checks"][0]["rule_quote"] = "not the supplied rule"
+                final = self.result()
+                mutate(final)
+                model = self.model(first, final)
                 with self.assertRaises(self.runner.Incomplete):
                     self.run_fixture(model)
                 self.assertEqual(model.calls, 1)

@@ -22,18 +22,19 @@ FACTORY = Path(__file__).resolve().parents[1]
 def publish_factory(test, directory, message):
     """publish_factory() 将临时原厂的一次测试交付固定成带号发布，业务仓库提交不经过此入口。
 
-    已有标签不移动；同一测试原厂再次发布时递增补丁号，固定 UTC 构建资料后再提交和打标签。
+    已有标签不移动；同一测试原厂再次发布时递增末段，兼容旧三段与新四段测试资料。
     明确删除发布资料的旧布局仍保持未编号，供旧安装识别测试使用，不替历史版本补造身份。
     """
     metadata = directory / "engine/release.json"
     version = None
     if metadata.is_file():
         record = json.loads(metadata.read_text())
-        major, minor, patch = (int(part) for part in record["product_version"].split("."))
+        parts = [int(part) for part in record["product_version"].split(".")]
         tags = set(test.git(directory, "tag", "--list").splitlines())
-        while "v" + f"{major}.{minor}.{patch}" in tags:
-            patch += 1
-        version = f"{major}.{minor}.{patch}"
+        version = ".".join(str(part) for part in parts)
+        while "v" + version in tags:
+            parts[-1] += 1
+            version = ".".join(str(part) for part in parts)
         record.update(product_version=version, built_at="2026-11-25T12:00:00Z")
         metadata.write_text(json.dumps(record, indent=2) + "\n")
     test.git(directory, "add", "--all")

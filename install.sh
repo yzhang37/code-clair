@@ -53,19 +53,21 @@ def reject_constant(value):
 
 
 def select_manager():
-    """select_manager() 先按三段整数选最高稳定标签，再核对同提交的声明和启动文件。
+    """select_manager() 按四段整数选最高稳定标签，兼容末段为零的旧三段发布。
 
     引导时尚不能加载版本模块，因此这里只识别稳定标签的最小语法；完整版本逻辑由所选管理程序复核。
     无正式发布、同优先级多个标签或发布声明不匹配时停止，不能降级为执行任意 HEAD。
     """
     number = r"(0|[1-9][0-9]*)"
     stable = re.compile(r"v" + number + r"\." + number + r"\." + number
+                        + r"(?:\." + number + r")?"
                         + r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
     candidates = []
     for tag in git("for-each-ref", "--format=%(refname:strip=2)", "refs/tags").decode("utf-8").splitlines():
         matched = stable.fullmatch(tag)
         if matched:
-            candidates.append((tuple(int(matched[index]) for index in (1, 2, 3)), tag))
+            version = tuple(int(matched[index]) for index in (1, 2, 3)) + (int(matched[4] or 0),)
+            candidates.append((version, tag))
     if not candidates:
         raise ValueError("No stable Clarity release was found in the bootstrap source.")
     candidates.sort(key=lambda item: item[0])

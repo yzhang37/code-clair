@@ -303,8 +303,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn(".clarity/engine/runner/review.py", self.run_command(["make", "-n", "review"], cwd=child).stdout)
 
     def test_external_bootstrap_needs_no_installer_or_git_repository_in_target(self):
-        target = self.root / "bootstrap-target"
-        target.mkdir()
+        """test_external_bootstrap_needs_no_installer_or_git_repository_in_target() 从三段到四段正式发布核对实际引导与安装。"""
         binary = self.root / "bin"
         binary.mkdir()
         curl = binary / "curl"
@@ -318,12 +317,30 @@ class InstallFlowTests(unittest.TestCase):
         self.run_command(["git", "config", "--file", str(git_config),
                           "url." + self.source.as_uri() + ".insteadOf", "https://github.com/yzhang37/code-clair.git"])
         environment["GIT_CONFIG_GLOBAL"] = str(git_config)
-        result = subprocess.run(["sh", str(self.source / "install.sh"), "--source", str(self.source)],
-                                cwd=target, env=environment, input="", text=True, capture_output=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((target / ".clarity/update").is_file())
-        self.assertFalse((target / ".git").exists())
-        self.assertEqual({p.name for p in target.iterdir()}, {".clarity", "Makefile"})
+        tags = self.git(self.source, "tag", "--list").splitlines()
+        self.git(self.source, "tag", "-d", *tags)
+        self.git(self.source, "tag", "v99.0.0.01000")
+        metadata = self.source / "engine/release.json"
+        for version in ("1.1.5", "1.1.5.1000", "1.1.5.1001"):
+            with self.subTest(version=version):
+                declaration = json.loads(metadata.read_text())
+                declaration["product_version"] = version
+                metadata.write_text(json.dumps(declaration) + "\n")
+                commit = self.commit("bootstrap release " + version)
+                target = self.root / ("bootstrap-target-" + version)
+                target.mkdir()
+                result = subprocess.run(["sh", str(self.source / "install.sh")],
+                                        cwd=target, env=environment, input="", text=True, capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                record = self.read_manifest(target)
+                self.assertEqual(record["commit"], commit)
+                self.assertEqual(record["release"]["product_version"], version)
+                self.assertEqual(record["release"]["tag"], "v" + version)
+                self.assertEqual(record["selection"], {"mode": "stable"})
+                self.assertEqual(record["source"], "https://github.com/yzhang37/code-clair.git")
+                self.assertTrue((target / ".clarity/update").is_file())
+                self.assertFalse((target / ".git").exists())
+                self.assertEqual({p.name for p in target.iterdir()}, {".clarity", "Makefile"})
 
 
 if __name__ == "__main__":

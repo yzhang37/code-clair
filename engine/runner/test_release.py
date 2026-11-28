@@ -16,22 +16,32 @@ def declaration(version="1.0.0", built_at="2026-11-25T15:30:00Z"):
 
 
 class VersionTests(unittest.TestCase):
-    def test_core_segments_are_numeric_and_have_exactly_three_parts(self):
+    def test_core_segments_are_numeric_and_have_three_or_four_parts(self):
         self.assertLess(Version("4.2.0"), Version("4.10.0"))
         self.assertLess(Version("1.9.99"), Version("1.10.0"))
         self.assertLess(Version("4.99.99"), Version("10.0.0"))
-        self.assertEqual(Version("0.0.0").core, (0, 0, 0))
-        invalid = ["4.2", "4.2.0.1", "04.2.0", "4.02.0", "4.2.00", "4.00.950", "-1.0.0",
-                   "v1.0.0", " 1.0.0", "1.0.0\n", "１.0.0", "1.0.0-", "1.0.0+"]
+        self.assertLess(Version("1.1.5"), Version("1.1.5.1000"))
+        self.assertLess(Version("1.1.5.1000"), Version("1.1.5.1001"))
+        self.assertLess(Version("1.1.5.2"), Version("1.1.5.10"))
+        self.assertLess(Version("1.1.5.9999"), Version("1.1.5.10000"))
+        self.assertLess(Version("1.1.5.100000000000000000000"), Version("1.1.6"))
+        self.assertEqual(Version("0.0.0").core, (0, 0, 0, 0))
+        self.assertEqual(Version("0.0.0.0").core, (0, 0, 0, 0))
+        invalid = ["4.2", "4.2.0.1.0", "4.2.0.", "4.2.0.-1", "04.2.0", "4.02.0", "4.2.00",
+                   "4.2.0.00", "4.2.0.01", "4.00.950", "-1.0.0", "v1.0.0", " 1.0.0",
+                   "1.0.0\n", "１.0.0", "1.0.0.１", "1.0.0-", "1.0.0+", "1.0.0.1-", "1.0.0.1+"]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 Version(value)
 
     def test_prerelease_order_and_numeric_identifier_validation(self):
-        ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
-                   "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"]
-        self.assertEqual([str(value) for value in sorted(Version(value) for value in reversed(ordered))], ordered)
-        for value in ["1.0.0-01", "1.0.0-rc.01", "1.0.0-rc..1"]:
+        for core in ("1.0.0", "1.1.5.1000"):
+            ordered = [core + suffix for suffix in ("-alpha", "-alpha.1", "-alpha.beta", "-beta",
+                                                    "-beta.2", "-beta.11", "-rc.1", "")]
+            with self.subTest(core=core):
+                self.assertEqual([str(value) for value in sorted(Version(value) for value in reversed(ordered))], ordered)
+        self.assertLess(Version("1.1.5"), Version("1.1.5.1000-rc.1"))
+        for value in ["1.0.0-01", "1.0.0-rc.01", "1.0.0-rc..1", "1.1.5.1000-rc.01"]:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 Version(value)
         self.assertEqual(Version("1.0.0-rc.0").prerelease, ("rc", "0"))
@@ -43,11 +53,25 @@ class VersionTests(unittest.TestCase):
         self.assertFalse(before < after)
         self.assertEqual(str(before), "1.2.3+20261125093000")
         self.assertEqual(Version("1.2.3+001").metadata, ("001",))
+        self.assertEqual(Version("1.1.5.1000+first"), Version("1.1.5.1000+second"))
+        self.assertEqual(Version("1.1.5.1000-rc.2+001").metadata, ("001",))
+
+    def test_legacy_omitted_revision_has_zero_precedence_without_rewriting_identity(self):
+        for suffix in ("", "-rc.1", "+build.001", "-rc.1+build.001"):
+            with self.subTest(suffix=suffix):
+                legacy = Version("1.1.5" + suffix)
+                explicit = Version("1.1.5.0" + suffix)
+                self.assertEqual(legacy, explicit)
+                self.assertFalse(legacy < explicit)
+                self.assertFalse(explicit < legacy)
+                self.assertEqual(str(legacy), "1.1.5" + suffix)
+                self.assertEqual(str(explicit), "1.1.5.0" + suffix)
 
     def test_release_metadata_requires_valid_utc_and_does_not_guess_legacy_fields(self):
         self.assertIsNone(parse_release(None))
         expected = {"product_version": "1.0.0", "built_at": "2026-11-25T15:30:00Z"}
         self.assertEqual(parse_release(declaration()), expected)
+        self.assertEqual(parse_release(declaration("1.1.5.1000"))["product_version"], "1.1.5.1000")
         self.assertEqual(parse_release(declaration(built_at="2026-11-25T15:30:00.123Z"))["built_at"],
                          "2026-11-25T15:30:00.123Z")
         invalid = [b"", b"[]", b"null", b"{}", b"\xff", b'{"product_version":"1.0.0","product_version":"2.0.0"}',
@@ -75,6 +99,21 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(compare(installed, {**installed, "product_version": "1.0.0+other", "commit": "two"}),
                          "conflict")
         self.assertEqual(compare(installed, {**installed, "product_version": "2.0.0"}), "conflict")
+
+    def test_revision_comparison_preserves_downgrade_and_same_number_conflict_guards(self):
+        legacy = {"kind": "release", "product_version": "1.1.5", "commit": "legacy-release"}
+        installed = {"kind": "release", "product_version": "1.1.5.1000", "commit": "revision-1000"}
+        candidate = {"kind": "release", "product_version": "1.1.5.1001", "commit": "revision-1001"}
+        self.assertEqual(compare(legacy, installed, "forward"), "newer")
+        self.assertEqual(compare(installed, candidate, "forward"), "newer")
+        self.assertEqual(compare(candidate, installed, "forward"), "older")
+        self.assertEqual(compare(installed, legacy, "forward"), "older")
+        self.assertEqual(compare(installed, dict(installed)), "same")
+        self.assertEqual(compare(installed, {**installed, "commit": "other-source"}, "forward"), "conflict")
+        self.assertEqual(compare(installed, {**installed, "product_version": "1.1.5.1001"}), "conflict")
+        self.assertEqual(compare(legacy, {**legacy, "product_version": "1.1.5.0", "commit": "other-source"}),
+                         "conflict")
+        self.assertEqual(compare(legacy, {**legacy, "product_version": "1.1.5.0"}), "conflict")
 
     def test_legacy_and_development_need_verified_commit_relationships(self):
         legacy = {"kind": "legacy", "product_version": None, "built_at": None, "commit": "old"}
@@ -178,6 +217,19 @@ class ReleaseGitTests(unittest.TestCase):
         selected_preview = select(self.repo, self.git, "v5.0.0-rc.1")
         self.assertEqual((selected_preview["kind"], selected_preview["commit"]), ("prerelease", preview))
 
+    def test_revision_releases_supersede_legacy_without_rewriting_its_tag(self):
+        legacy = self.commit("1.1.5", tag="v1.1.5")
+        first = self.commit("1.1.5.1000", tag="v1.1.5.1000")
+        self.assertEqual(select(self.repo, self.git)["commit"], first)
+        latest = self.commit("1.1.5.1001", tag="v1.1.5.1001", annotated=True)
+        self.commit("1.1.5.1002-rc.1", tag="v1.1.5.1002-rc.1")
+        chosen = select(self.repo, self.git)
+        self.assertEqual((chosen["commit"], chosen["ref"], chosen["product_version"]),
+                         (latest, "v1.1.5.1001", "1.1.5.1001"))
+        original = select(self.repo, self.git, "v1.1.5")
+        self.assertEqual((original["commit"], original["tag"], original["product_version"]),
+                         (legacy, "v1.1.5", "1.1.5"))
+
     def test_preview_only_source_has_no_default_formal_release(self):
         self.commit("1.0.0-rc.1", tag="v1.0.0-rc.1")
         with self.assertRaisesRegex(ValueError, "No stable"):
@@ -219,6 +271,20 @@ class ReleaseGitTests(unittest.TestCase):
         self.commit("1.0.0+20261125100000", tag="v1.0.0+20261125100000")
         with self.assertRaisesRegex(ValueError, "same version precedence"):
             select(self.repo, self.git)
+
+    def test_legacy_and_explicit_zero_revision_tags_need_disambiguation(self):
+        legacy = self.commit("1.1.5", tag="v1.1.5")
+        explicit = self.commit("1.1.5.0", tag="v1.1.5.0")
+        with self.assertRaisesRegex(ValueError, "same version precedence"):
+            select(self.repo, self.git)
+        self.assertEqual(select(self.repo, self.git, "v1.1.5")["commit"], legacy)
+        self.assertEqual(select(self.repo, self.git, "v1.1.5.0")["commit"], explicit)
+
+    def test_equal_precedence_does_not_make_different_version_spellings_matching_tags(self):
+        self.commit("1.1.5", tag="v1.1.5")
+        self.git(self.repo, "tag", "v1.1.5.0")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            select(self.repo, self.git, "v1.1.5.0")
 
     def test_malformed_or_linked_release_declaration_is_not_legacy(self):
         self.commit("1.0.0")

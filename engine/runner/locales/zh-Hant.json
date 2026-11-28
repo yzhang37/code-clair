@@ -397,7 +397,7 @@
     "Multiple stable release tags have the same version precedence.": "多個正式發行標籤具有相同的版本優先順序。",
     "No stable Clarity release was found in the selected source.": "所選來源中找不到 Clarity 正式發行版。",
     "Numeric prerelease identifiers cannot contain leading zeros.": "預先發行版本中的數字識別碼不允許有前置零。",
-    "Product version must be a complete SemVer with no leading zeros.": "產品版本必須是完整的 SemVer，且不允許數字段有前置零。",
+    "Product version must have three or four numeric components with no leading zeros.": "產品版本必須包含三段或四段數字，各段不允許前置零。",
     "Product version: ": "產品版本：",
     "Recorded release identity is invalid.": "登記的發行身分無效。",
     "Recorded version selection is invalid.": "登記的版本選擇無效。",

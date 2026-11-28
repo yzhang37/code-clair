@@ -751,10 +751,10 @@ def validate_fixture(output, snapshot, path, document, rules, expected):
 
 
 def make_fixture_reply_feedback(snapshot, path, document, rules, expected):
-    """make_fixture_reply_feedback() 只把固定案例回包的格式或预期账目错误交回原会话纠正一次。
+    """make_fixture_reply_feedback() 把固定案例回包的格式、预期账目或已采用材料的引用错误交回原会话一次。
 
-    完整判断仍由原 validate_fixture 验收；显式证据不足、输入身份错误或它先报告的引文/判断错误不续接。
-    反馈不改回包或固定预期，也不要求 matched，避免把重交机会变成迁就规则的通过指令。
+    只分类原 validate_fixture 的首个错误；未知规则路径、输入身份错误、显式证据不足和判断状态错误不新增引用反馈。
+    引用重核仍限于已交付原文及原预期区段，不代改行号、引文或判断，也不要求 matched；完整重交仍交原校验器验收。
     """
     import jsonschema
     from model_common import _load_json
@@ -763,6 +763,11 @@ def make_fixture_reply_feedback(snapshot, path, document, rules, expected):
     accounting_errors = {
         tr('Fixture expectation identifier is invalid or duplicated: ') + path,
         tr('Fixture verification does not cover every positive/negative expectation and rationale boundary: ') + path,
+    }
+    reference_errors = {
+        tr('Fixture verification has no valid case or rule location: ') + path: "case or rule location",
+        tr('Fixture quotation differs from the original: ') + path: "original-source quotation",
+        tr('Fixture quotation is outside its corresponding positive/negative section: ') + path: "expectation-section citation",
     }
 
     def reply_feedback(text):
@@ -784,25 +789,34 @@ def make_fixture_reply_feedback(snapshot, path, document, rules, expected):
                 try:
                     validate_fixture(output, snapshot, path, document, rules, expected)
                 except Incomplete as failure:
-                    # 只分类原校验器先报告的两类账目错误，避免复制或放宽它的判断算法。
-                    # 首个账目错误之后仍可能有其他缺陷；重交整答须再次完整验收，不能把发送反馈当作已通过。
-                    if str(failure) not in accounting_errors:
+                    error = str(failure)
+                    if error in accounting_errors:
+                        counts = {}
+                        for check in output["checks"]:
+                            counts[check["id"]] = counts.get(check["id"], 0) + 1
+                        problem = ("Each expected ID must appear exactly once in checks. Expected ID counts: "
+                                   + json.dumps(dict.fromkeys(expected, 1), ensure_ascii=False)
+                                   + "; actual ID counts: " + json.dumps(counts, ensure_ascii=False) + ".")
+                        # 原请求已含完整预期；异常长的回包标识不能让一次格式反馈重新变成大型材料请求。
+                        if len(problem) > 6500:
+                            problem = ("The checks have missing, repeated or unknown IDs. "
+                                       "Use every expected ID from the original input exactly once.")
+                    elif error in reference_errors:
+                        # 未采用路径不属于可纠正的原文位置；只提示重读，不复制校验算法或为模型选择正确引文。
+                        if any(check["rule_path"] not in rules for check in output["checks"]):
+                            return None
+                        problem = ("Original-source validation rejected a fixture " + reference_errors[error] + ". "
+                                   "Re-read the supplied fixture and adopted rules. Verify the original case_line, "
+                                   "rule_line and exact within-line case_quote and rule_quote. Keep each expected ID "
+                                   "paired with its original fixture section. Correct citations only from the supplied "
+                                   "text; do not invent an excerpt or change a judgment merely to pass.")
+                    else:
                         return None
-                    counts = {}
-                    for check in output["checks"]:
-                        counts[check["id"]] = counts.get(check["id"], 0) + 1
-                    problem = ("Each expected ID must appear exactly once in checks. Expected ID counts: "
-                               + json.dumps(dict.fromkeys(expected, 1), ensure_ascii=False)
-                               + "; actual ID counts: " + json.dumps(counts, ensure_ascii=False) + ".")
-                    # 原请求已含完整预期；异常长的回包标识不能让一次格式反馈重新变成大型材料请求。
-                    if len(problem) > 6500:
-                        problem = ("The checks have missing, repeated or unknown IDs. "
-                                   "Use every expected ID from the original input exactly once.")
                 else:
                     return None
         return ("Your fixture reply could not be accepted. " + problem
                 + " Return one complete JSON object under the original schema and the same snapshot_id and case_path."
-                + " Correct the response format or ID accounting without changing the supplied rules, fixture or expectations."
+                + " Correct the reported response or citation error without changing the supplied rules, fixture or expectations."
                 + " Keep evidence-based judgments and exact original quotations; a correction does not require matched."
                 + " If the supplied evidence is insufficient, report incomplete instead of inventing a judgment.")
 
@@ -810,7 +824,7 @@ def make_fixture_reply_feedback(snapshot, path, document, rules, expected):
 
 
 def run_fixture(model, directory, name, snapshot, path, document, rules, view, responses, texts, repository):
-    """run_fixture() 单独交付完整案例和规则，格式或预期账目错误可在原会话重交一次，再按原标准验收。
+    """run_fixture() 单独交付完整案例和规则，格式、预期账目或已采用材料的引用错误可在原会话重交一次。
 
     首答与反馈由 ACP 留存；只有最终严格验收通过的结果写入缓存，重交不改变规则、案例或判断标准。
     """

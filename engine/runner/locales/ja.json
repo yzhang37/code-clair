@@ -397,7 +397,7 @@
     "Multiple stable release tags have the same version precedence.": "複数の安定版リリースタグが同じバージョン優先順位を持っています。",
     "No stable Clarity release was found in the selected source.": "選択した取得元に Clarity の安定版リリースが見つかりません。",
     "Numeric prerelease identifiers cannot contain leading zeros.": "プレリリースの数値識別子に先頭のゼロは使用できません。",
-    "Product version must be a complete SemVer with no leading zeros.": "製品バージョンは完全な SemVer で指定し、数値部分に先頭のゼロを使用しないでください。",
+    "Product version must have three or four numeric components with no leading zeros.": "製品バージョンは3個または4個の数値部分で指定し、各部分に先頭のゼロを使用しないでください。",
     "Product version: ": "製品バージョン：",
     "Recorded release identity is invalid.": "記録されたリリース識別情報が無効です。",
     "Recorded version selection is invalid.": "記録されたバージョン選択が無効です。",

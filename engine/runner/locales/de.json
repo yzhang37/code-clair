@@ -397,7 +397,7 @@
     "Multiple stable release tags have the same version precedence.": "Mehrere Tags stabiler Versionen haben denselben Versionsrang.",
     "No stable Clarity release was found in the selected source.": "In der ausgewählten Quelle wurde keine stabile Clarity-Version gefunden.",
     "Numeric prerelease identifiers cannot contain leading zeros.": "Numerische Vorabversionskennungen dürfen keine führenden Nullen enthalten.",
-    "Product version must be a complete SemVer with no leading zeros.": "Die Produktversion muss eine vollständige SemVer-Version ohne führende Nullen in numerischen Bestandteilen sein.",
+    "Product version must have three or four numeric components with no leading zeros.": "Die Produktversion muss aus drei oder vier numerischen Bestandteilen ohne führende Nullen bestehen.",
     "Product version: ": "Produktversion: ",
     "Recorded release identity is invalid.": "Die gespeicherte Versionsidentität ist ungültig.",
     "Recorded version selection is invalid.": "Die gespeicherte Versionsauswahl ist ungültig.",

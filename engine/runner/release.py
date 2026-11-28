@@ -13,6 +13,7 @@ RELEASE_PATH = "engine/release.json"
 _NUMBER = r"(?:0|[1-9][0-9]*)"
 _VERSION = re.compile(
     rf"({_NUMBER})\.({_NUMBER})\.({_NUMBER})"
+    rf"(?:\.({_NUMBER}))?"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
 )
@@ -22,8 +23,9 @@ _COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 @total_ordering
 class Version:
-    """Version() 表示完整三段 SemVer，排序只使用核心版本和预发布标识。
+    """Version() 表示本项目的四段数值版本，兼容省略末段的旧三段版本。
 
+    缺失末段按零参与排序但保留原始拼写；四段核心之后沿用 SemVer 的预发布和构建标识规则。
     构建元数据保留供展示，但不参与相等或先后判断；身份冲突由 commit 另行核对。
     """
 
@@ -31,37 +33,37 @@ class Version:
         """__init__() 一次验证各数字段及 ASCII 标识，避免将补零或简写解释成另一套版本。"""
         matched = _VERSION.fullmatch(text) if isinstance(text, str) else None
         if matched is None:
-            raise ValueError("Product version must be a complete SemVer with no leading zeros.")
-        prerelease = tuple(matched[4].split(".")) if matched[4] else ()
+            raise ValueError("Product version must have three or four numeric components with no leading zeros.")
+        prerelease = tuple(matched[5].split(".")) if matched[5] else ()
         if any(part.isdigit() and len(part) > 1 and part.startswith("0") for part in prerelease):
             raise ValueError("Numeric prerelease identifiers cannot contain leading zeros.")
         self.text = text
-        self.core = tuple(int(matched[index]) for index in (1, 2, 3))
+        self.core = tuple(int(matched[index] or "0") for index in (1, 2, 3, 4))
         self.prerelease = prerelease
-        self.metadata = tuple(matched[5].split(".")) if matched[5] else ()
+        self.metadata = tuple(matched[6].split(".")) if matched[6] else ()
 
     def __str__(self):
         """__str__() 返回已验证的原始版本拼写，包含仅供追溯的构建元数据。"""
         return self.text
 
     def _precedence(self):
-        """_precedence() 用可直接比较的数值键表达 SemVer 的稳定版及预发布优先级。
+        """_precedence() 在四段数值核心后用 SemVer 的稳定版及预发布优先级构造比较键。
 
         先区分稳定版，再逐标识区分数字与文本；元组的前缀规则自然使较短预发布序列在前。
-        每次构造按标识总长度计算，不按构建日期或整个版本字符串排序。
+        数字标识按整数、文本标识按 ASCII 比较，不按构建日期或整个版本字符串排序。
         """
         preview = (0, tuple((0, int(part)) if part.isdigit() else (1, part)
                             for part in self.prerelease)) if self.prerelease else (1,)
         return self.core, preview
 
     def __eq__(self, other):
-        """__eq__() 按 SemVer 优先级比较，允许构建元数据不同而发布版本优先级相同。"""
+        """__eq__() 按数值核心和预发布标识比较，允许省略零末段或构建元数据不同而优先级相同。"""
         if not isinstance(other, Version):
             return NotImplemented
         return self.core == other.core and self.prerelease == other.prerelease
 
     def __lt__(self, other):
-        """__lt__() 按三段整数、预发布标识判断先后，不把 4.10 排到 4.2 前面。"""
+        """__lt__() 按四段整数、预发布标识判断先后，不把 4.10 排到 4.2 前面。"""
         if not isinstance(other, Version):
             return NotImplemented
         return self._precedence() < other._precedence()
@@ -149,7 +151,7 @@ def identity(cache: Path, commit: str, git) -> dict:
 
 
 def select(cache: Path, git, ref: str | None = None) -> dict:
-    """select() 选择显式 Git 引用，或按 SemVer 数值找最高稳定标签，并核对其发布声明。
+    """select() 选择显式 Git 引用，或按版本数值找最高稳定标签，并核对其发布声明。
 
     默认不退回分支 HEAD，也不因最高标签损坏而悄悄安装次高版；相同优先级的多个稳定标签须消歧。
     标签共解析一次版本，排序成本为 O(T log T) 次版本比较；只有最高候选才读取完整发布声明。
