@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import Counter
+from array import array
+from collections import Counter, OrderedDict
 from collections.abc import Callable
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import stat
+import sys
+from threading import RLock
 
 from model_common import ModelFailure, _load_json
 
@@ -24,6 +29,11 @@ MAX_REPLY_FEEDBACK_GAPS = 20
 # 同会话反馈总预算为 8000 字符；预留 300 给外层已验证发现的记账提示，避免补充提示使回合超限。
 MAX_REPLY_FEEDBACK_CHARS = 7_700
 VERSIONS = {"current": "current_files", "baseline": "baseline_changed_files"}
+# 分页通常连续读取同一文件；保留已核验正文和紧凑行索引，避免每页重复扫描全文。
+# 预算只约束留存项；单份超大正文独占缓存，既不另加文件门槛，也不累积多份超大文件。
+MAX_CACHED_TEXT_BYTES = 256 * 1024 * 1024
+_LINE_END = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+_LINE_END_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
 def _relative_path(path, *, prefix=False):
@@ -134,45 +144,57 @@ def _audit_object(pairs):
 
 
 def _line_starts(text):
-    """_line_starts() 保留既有分行边界，累计每行和文件尾在 Unicode 原文中的字符偏移。"""
-    starts = [0]
-    for line in text.splitlines(keepends=True):
-        starts.append(starts[-1] + len(line))
+    """_line_starts() 按 str.splitlines 的边界保存行首和文件尾，不复制每行正文。
+
+    正则按原文顺序识别全部既有分隔符，CRLF 只作为一个边界；无结尾分隔符的尾行另加 EOF。
+    单次扫描随正文长度线性增长，紧凑无符号偏移的空间随行数增长，不为百万行各建字符串及整数对象。
+    """
+    starts = array("Q", [0])
+    starts.extend(match.end() for match in _LINE_END.finditer(text))
+    if starts[-1] < len(text):
+        starts.append(len(text))
     return starts
 
 
-def _read_reply(path, version, record, start_line=1, line_count=200, start_column=1, char_limit=16000):
-    """_read_reply() 共用既有有界原文与行号展示算法，供工具交付及接收端逐字段核对。"""
+def _read_reply(path, version, record, start_line=1, line_count=200, start_column=1, char_limit=16000, *, line_starts=None):
+    """_read_reply() 按同一字符游标生成有界正文和行号，供工具及接收端逐字段核对。
+
+    调用方可复用本份冻结正文的行索引；不传时仍自行建立，输出及范围校验不变。
+    索引已存在时只切本页实际交付片段，成本随本页行数和字符数增长，不随整份文件大小增长。
+    """
     _integer(start_line, "start_line", 1)
     _integer(line_count, "line_count", 1, MAX_LINES)
     _integer(start_column, "start_column", 1)
     _integer(char_limit, "char_limit", 1, MAX_CHARS)
-    lines = record["text"].splitlines(keepends=True)
-    if start_line > len(lines) + 1 or start_line == len(lines) + 1 and start_column != 1:
+    text = record["text"]
+    starts = _line_starts(text) if line_starts is None else line_starts
+    total_lines = len(starts) - 1
+    if start_line > total_lines + 1 or start_line == total_lines + 1 and start_column != 1:
         raise ValueError("Context cursor is past the file")
-    if start_line <= len(lines) and start_column > len(lines[start_line - 1]) + 1:
+    if start_line <= total_lines and start_column > starts[start_line] - starts[start_line - 1] + 1:
         raise ValueError("Context column is past the line")
     pieces, numbered_pieces, remaining = [], [], char_limit
     cursor_line, cursor_column = start_line, start_column
     end_line, end_column = start_line, start_column - 1
-    stop_line = min(len(lines) + 1, start_line + line_count)
+    stop_line = min(total_lines + 1, start_line + line_count)
     while cursor_line < stop_line and remaining:
-        line = lines[cursor_line - 1]
-        piece = line[cursor_column - 1:cursor_column - 1 + remaining]
+        line_start, line_end = starts[cursor_line - 1], starts[cursor_line]
+        piece_start = line_start + cursor_column - 1
+        piece = text[piece_start:min(line_end, piece_start + remaining)]
         pieces.append(piece)
         remaining -= len(piece)
         if piece:
             numbered_pieces.append(f"{cursor_line}: {piece}")
             end_line, end_column = cursor_line, cursor_column + len(piece) - 1
         cursor_column += len(piece)
-        if cursor_column > len(line):
+        if cursor_column > line_end - line_start:
             cursor_line, cursor_column = cursor_line + 1, 1
-    continuation = {"start_line": cursor_line, "start_column": cursor_column} if cursor_line <= len(lines) else None
+    continuation = {"start_line": cursor_line, "start_column": cursor_column} if cursor_line <= total_lines else None
     return {"version": version, "path": path, "oid": record["oid"], "mode": record["mode"],
             "text": "".join(pieces), "numbered_text": "".join(numbered_pieces),
             "start_line": start_line, "start_column": start_column,
             "end_line": end_line, "end_column": end_column, "next": continuation,
-            "total_lines": len(lines), "truncated": continuation is not None}
+            "total_lines": total_lines, "truncated": continuation is not None}
 
 
 def _same_json(left, right):
@@ -251,7 +273,7 @@ def _native_target(raw_path, cwd, context):
     return version, path
 
 
-def _received_read(call, context, cwd):
+def _received_read(call, context, cwd, *, line_starts=None):
     """_received_read() 只确认原生全文或自有有界结果与冻结正文、输入及身份逐项相等的区间。"""
     raw = call.get("rawInput")
     if not isinstance(raw, dict):
@@ -277,9 +299,15 @@ def _received_read(call, context, cwd):
     version, path = arguments.get("version", "current"), arguments.get("path")
     if not isinstance(version, str) or version not in VERSIONS or not isinstance(path, str) or path not in context.get(version, {}):
         return None
+    indices = {} if line_starts is None else line_starts
+    key = (version, path)
+    if key not in indices:
+        indices[key] = _line_starts(context[version][path]["text"])
+    starts = indices[key]
     try:
         expected = _read_reply(path, version, context[version][path],
-                               **{key: value for key, value in arguments.items() if key not in {"path", "version"}})
+                               **{key: value for key, value in arguments.items() if key not in {"path", "version"}},
+                               line_starts=starts)
     except (TypeError, ValueError):
         return None
     text = _completed_text(call)
@@ -291,11 +319,11 @@ def _received_read(call, context, cwd):
         return None
     if not _same_json(body, expected):
         return None
-    start = _line_starts(context[version][path]["text"])[expected["start_line"] - 1] + expected["start_column"] - 1
+    start = starts[expected["start_line"] - 1] + expected["start_column"] - 1
     return (version, path, expected["start_line"], expected["start_column"], len(expected["text"]), expected["truncated"], None), start, start + len(expected["text"])
 
 
-def _transport_reads(context, events_path):
+def _transport_reads(context, events_path, *, line_starts=None):
     """_transport_reads() 按会话与工具调用状态确认已完成正文，不将服务端生成记录当接收证明。
 
     同一调用的省略字段沿用已记录值，完整终态的相同通知可幂等；终态冲突、孤立更新或
@@ -357,9 +385,10 @@ def _transport_reads(context, events_path):
             raise ValueError("Invalid context tool status")
         calls[identifier] = merged
     received = []
+    indices = {} if line_starts is None else line_starts
     for call in calls.values():
         if call.get("status") == "completed":
-            read = _received_read(call, context, sessions[0].get("cwd"))
+            read = _received_read(call, context, sessions[0].get("cwd"), line_starts=indices)
             if read is not None:
                 received.append(read)
     return received
@@ -379,8 +408,8 @@ def assess_delivery(context, log_path, *, events_path=None):
     服务端记录的调用不计交付，正文后的成功重读可独立补齐缺口。
     低层正文分行成本随字符数增长；每文件的 R 个区间排序合并为 O(R log R)，空间随
     行数、审计区间和回执缺口数增长。
-    传输核对另载入协议载荷，空间随其大小增长；每次确认还重建所读文件的分页，成本
-    随各次对应文件的正文长度累计，调用方应传入本次阶段专用日志。
+    传输核对另载入协议载荷，空间随其大小增长；同一次核验共用每文件行索引，确认正文的
+    分页成本只随实际回包字符数累计，不为每页再次扫描全文。调用方应传本次阶段专用日志。
     """
     receipt = {"complete": False, "audit_valid": False, "transport_confirmed": False,
                "current": {"total": 0, "complete": 0, "missing": []},
@@ -468,7 +497,9 @@ def assess_delivery(context, log_path, *, events_path=None):
             for material in snapshot.values():
                 material["intervals"] = []
         try:
-            for key, start, end in _transport_reads(context, events_path):
+            indices = {(version, path): material["starts"]
+                       for version, snapshot in files.items() for path, material in snapshot.items()}
+            for key, start, end in _transport_reads(context, events_path, line_starts=indices):
                 if audit_reads[key] <= 0:
                     raise ValueError("Received context read has no server audit")
                 audit_reads[key] -= 1
@@ -590,6 +621,10 @@ class ContextStore:
         self.root = Path(root).absolute()
         if self.root.is_symlink() or not self.root.is_dir():
             raise ValueError("Context root must be an ordinary directory")
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
+        self._verified = {}
+        self._cache_lock = RLock()
         self.log_path = None
         if log_path is not None:
             log = Path(log_path).absolute()
@@ -620,11 +655,13 @@ class ContextStore:
                     raise ValueError("Invalid context manifest checksum")
             self.files[version] = files
 
-    def _read_bytes(self, relative, limit=None):
-        """_read_bytes() 逐级用不跟随链接的目录描述符打开投影，拒绝链接及特殊文件。
+    @contextmanager
+    def _projection_file(self, relative):
+        """_projection_file() 逐级用不跟随链接的目录描述符打开投影，拒绝链接及特殊文件。
 
         各级目录均相对于已打开的父目录定位，避免检查之后换成符号链接时越过边界。
         文件须只有一个硬链接，防止把宿主文件作为清单路径的替身；查询不等待 FIFO。
+        打开后的同一文件描述符贯穿首次内容验证或后续状态检查，不另开路径后误读替代文件。
         """
         descriptor = None
         try:
@@ -640,12 +677,29 @@ class ContextStore:
                 metadata = os.fstat(source.fileno())
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise ValueError("Context file must be an unlinked ordinary projection")
-                return source.read() if limit is None else source.read(limit + 1)
+                yield source, metadata
         except OSError as error:
             raise ValueError("Context file is missing or unsafe") from error
         finally:
             if descriptor is not None:
                 os.close(descriptor)
+
+    @staticmethod
+    def _signature(metadata):
+        """_signature() 绑定已经校验的文件身份及内容变动标记，不只比较可恢复的大小和修改时间。"""
+        return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns,
+                metadata.st_ctime_ns, metadata.st_mode, metadata.st_nlink)
+
+    def _read_bytes(self, relative, limit=None, *, source=None):
+        """_read_bytes() 从安全打开的同一文件读取有界字节，并拒绝读取期间的投影变动。"""
+        if source is None:
+            with self._projection_file(relative) as (opened, _):
+                return self._read_bytes(relative, limit, source=opened)
+        before = self._signature(os.fstat(source.fileno()))
+        raw = source.read() if limit is None else source.read(limit + 1)
+        if self._signature(os.fstat(source.fileno())) != before:
+            raise ValueError("Frozen context file changed during read")
+        return raw
 
     def _version(self, version):
         """_version() 只接受显式的新旧版本名称，不把未知版本回退成当前正文。"""
@@ -654,19 +708,44 @@ class ContextStore:
         return self.files[version]
 
     def _text(self, path, version):
-        """_text() 先查原路径清单再读投影，并核对完整字节以拒绝变动或截断的证据。"""
+        """_text() 首次核验全文后缓存正文及行索引，每次查询仍检查同一投影身份。
+
+        首次必须核对完整 SHA、UTF-8 和行数；缓存命中只复用这份已验证且不可变的正文。
+        每次安全打开并比较 inode、ctime、mtime、大小、模式及链接数；淘汰后仍保留首次身份，不能接纳替换文件。
+        LRU 的留存预算按实际字符串和紧凑索引计算；单份超大文件独占缓存，不新增取材容量限制。
+        锁只保护首次装载和缓存账目，返回的字符串及索引供各页只读使用；FastMCP 并发不会重复插入或算错预算。
+        """
         _relative_path(path)
         files = self._version(version)
         if path not in files:
             raise ValueError("Unknown context path")
         record = files[path]
-        raw = self._read_bytes(record["view_path"], record["bytes"])
-        if len(raw) != record["bytes"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
-            raise ValueError("Frozen context file changed")
-        text = raw.decode("utf-8")
-        if len(text.splitlines()) != record["lines"]:
-            raise ValueError("Frozen context line count changed")
-        return text, record
+        key = (version, path)
+        with self._cache_lock, self._projection_file(record["view_path"]) as (source, metadata):
+            signature = self._signature(metadata)
+            if key in self._verified and self._verified[key] != signature:
+                raise ValueError("Frozen context file changed")
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached[0], record, cached[1]
+            raw = self._read_bytes(record["view_path"], record["bytes"], source=source)
+            if len(raw) != record["bytes"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
+                raise ValueError("Frozen context file changed")
+            text = raw.decode("utf-8")
+            starts = _line_starts(text)
+            if len(starts) - 1 != record["lines"]:
+                raise ValueError("Frozen context line count changed")
+            if self._signature(os.fstat(source.fileno())) != signature:
+                raise ValueError("Frozen context file changed during validation")
+            self._verified[key] = signature
+            size = sys.getsizeof(text) + sys.getsizeof(starts)
+            while self._cache and self._cache_bytes + size > MAX_CACHED_TEXT_BYTES:
+                _, discarded = self._cache.popitem(last=False)
+                self._cache_bytes -= discarded[2]
+            self._cache[key] = (text, starts, size)
+            self._cache_bytes += size
+            return text, record, starts
 
     def _audit(self, tool, **values):
         """_audit() 只在调用方指定的视图外记录查询边界，不记录搜索正文或文件载荷。"""
@@ -687,7 +766,7 @@ class ContextStore:
         成功时只记录全文件范围的 read_file 元数据；路径越界、投影变化或审计写入失败
         仍传播错误，不记录正文，此入口不作为模型可调用工具暴露。
         """
-        text, _ = self._text(path, version)
+        text, _, _ = self._text(path, version)
         if not isinstance(observed_text, str) or observed_text != text:
             return False
         self._audit("read_file", version=version, path=path, start_line=1, start_column=1,
@@ -715,14 +794,15 @@ class ContextStore:
         尚未交付的正文，而不是把长行后半截丢弃。
         numbered_text 复用同一游标给实际片段加原始行号，帮助引用定位；前缀只属于展示，
         原文证据仍是 text，长行续页的起始列仍由 start_column 表示。
-        每次核验完整投影并按现有审核器的 splitlines 规则分行，成本随本文件长度增长。
+        首次核验原文并建行索引；后续安全检查文件身份后只读取本页字符，不重复扫描全文。
         """
         _integer(start_line, "start_line", 1)
         _integer(line_count, "line_count", 1, MAX_LINES)
         _integer(start_column, "start_column", 1)
         _integer(char_limit, "char_limit", 1, MAX_CHARS)
-        text, record = self._text(path, version)
-        result = _read_reply(path, version, {**record, "text": text}, start_line, line_count, start_column, char_limit)
+        text, record, starts = self._text(path, version)
+        result = _read_reply(path, version, {**record, "text": text}, start_line, line_count, start_column, char_limit,
+                             line_starts=starts)
         self._audit("read_file", version=version, path=path, start_line=start_line, start_column=start_column,
                     returned_chars=len(result["text"]), truncated=result["truncated"])
         return result
@@ -742,18 +822,24 @@ class ContextStore:
             raise ValueError("Context search requires one nonempty bounded literal line")
         matches, total = [], 0
         for path in sorted(path for path in files if path.startswith(prefix)):
-            text, _ = self._text(path, version)
-            for number, line in enumerate(text.splitlines(), 1):
-                column = line.find(query)
-                if column < 0:
+            text, _, starts = self._text(path, version)
+            for number in range(1, len(starts)):
+                start, end = starts[number - 1], starts[number]
+                if text[max(start, end - 2):end] == "\r\n":
+                    end -= 2
+                elif end > start and text[end - 1] in _LINE_END_CHARS:
+                    end -= 1
+                position = text.find(query, start, end)
+                if position < 0:
                     continue
+                column = position - start
                 if offset <= total < offset + limit:
                     # 首个命中前保留少量邻文；即使命中很靠后，也不以行首摘录隐藏命中位置。
-                    start = max(0, column - 60)
-                    excerpt = line[start:start + EXCERPT_CHARS]
+                    excerpt_start = max(0, column - 60)
+                    excerpt = text[start + excerpt_start:min(end, start + excerpt_start + EXCERPT_CHARS)]
                     matches.append({"path": path, "line": number, "column": column + 1,
-                                    "text": excerpt, "match_length": len(query), "excerpt_start_column": start + 1,
-                                    "excerpt_truncated": start > 0 or start + len(excerpt) < len(line)})
+                                    "text": excerpt, "match_length": len(query), "excerpt_start_column": excerpt_start + 1,
+                                    "excerpt_truncated": excerpt_start > 0 or excerpt_start + len(excerpt) < end - start})
                 total += 1
         next_offset = offset + len(matches) if offset + len(matches) < total else None
         self._audit("search", version=version, prefix=prefix, query_chars=len(query), offset=offset,

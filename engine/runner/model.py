@@ -73,10 +73,11 @@ def _restore_view_permissions(root):
 
 
 def agent_settings(config, *, from_environment=False):
-    """agent_settings() 固定实际启动选择；旧 codex_bin 配置仍指向本地 Codex，但改走 ACP。
+    """agent_settings() 固定 Agent 与适配器选择；旧 codex_bin 配置仍可指定本地 Codex，但改走 ACP。
 
     新用户优先使用已安装的 Pi，其后是 Codex；明确选择始终优先，不静默切换其他 Agent。
     自定义 argv 直接连接已有 ACP 服务，后续 Agent 不要求在此增加原生输出解析器。
+    Codex 的 agent_bin 保留本机发现结果，默认执行程序由已选 ACP 适配器管理，只有 codex_bin 主动覆盖。
     """
     selected = dict(config)
     requested = os.environ.get("CLARITY_AGENT") if from_environment else None
@@ -194,7 +195,10 @@ class ModelClient:
                     if source.is_file():
                         (home / "auth.json").symlink_to(source.resolve())
                     environment["CODEX_HOME"] = str(home)
-                    environment["CODEX_PATH"] = config.get("codex_bin") or config.get("agent_bin", "codex")
+                    # agent_bin 常是自动发现后保存的本机路径，不能据此覆盖适配器配套的默认程序。
+                    # 只有用户通过专用 codex_bin 明确选择时才覆盖，保留自定义程序意图。
+                    if config.get("codex_bin"):
+                        environment["CODEX_PATH"] = config["codex_bin"]
                     instruction_file = root / "instructions.txt"
                     instruction_file.write_text(instructions)
                     overrides = {"sandbox_mode": "read-only", "model_instructions_file": str(instruction_file)}

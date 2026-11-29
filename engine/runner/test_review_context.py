@@ -8,7 +8,10 @@ from pathlib import Path
 import stat
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
+import review_context
 from model_common import ModelFailure
 from review_context import ContextStore, EXCERPT_CHARS, assess_delivery, make_reply_feedback, materialize_context
 
@@ -326,6 +329,97 @@ class ReviewContextTests(unittest.TestCase):
         path.write_text("modified")
         with self.assertRaisesRegex(ValueError, "changed"):
             store.read_file("a.py")
+
+    def test_many_pages_and_search_reuse_one_verified_text_and_line_index(self):
+        text = "".join(f"line {number} needle 中文\r\n" for number in range(300))
+        store = self.store({"a.py": frozen(text)})
+        with patch.object(store, "_read_bytes", wraps=store._read_bytes) as reads, \
+                patch.object(store, "_projection_file", wraps=store._projection_file) as opens, \
+                patch.object(review_context, "_line_starts", wraps=review_context._line_starts) as indices:
+            pieces, cursor, pages = [], {"start_line": 1, "start_column": 1}, 0
+            while cursor is not None:
+                reply = store.read_file("a.py", **cursor, line_count=3, char_limit=31)
+                pieces.append(reply["text"])
+                cursor, pages = reply["next"], pages + 1
+            self.assertEqual(store.search("needle")["total"], 300)
+            self.assertEqual(store.search("中文")["total"], 300)
+            self.assertEqual("".join(pieces), text)
+            self.assertGreater(pages, 100)
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual(indices.call_count, 1)
+            self.assertEqual(opens.call_count, pages + 2)
+
+    def test_cached_projection_rewrite_with_restored_mtime_is_rejected(self):
+        store = self.store({"a.py": frozen("original")})
+        self.assertEqual(store.read_file("a.py")["text"], "original")
+        path = self.root / "current/a.py"
+        original = path.stat()
+        path.chmod(0o600)
+        path.write_text("modified")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        path.chmod(0o444)
+        for query in (lambda: store.read_file("a.py"), lambda: store.search("original"),
+                      lambda: store.record_native_read("a.py", "current", "original")):
+            with self.subTest(query=query), self.assertRaisesRegex(ValueError, "changed"):
+                query()
+
+    def test_text_larger_than_cache_budget_still_reuses_one_verified_copy(self):
+        """test_text_larger_than_cache_budget_still_reuses_one_verified_copy() 核对单份超预算正文能续读，不退回逐页全文重扫。"""
+        text = "large original line\n" * 100
+        store = self.store({"large.txt": frozen(text)})
+        with patch.object(review_context, "MAX_CACHED_TEXT_BYTES", 64), \
+                patch.object(store, "_read_bytes", wraps=store._read_bytes) as reads, \
+                patch.object(review_context, "_line_starts", wraps=review_context._line_starts) as indices:
+            pieces, cursor = [], {"start_line": 1, "start_column": 1}
+            while cursor is not None:
+                reply = store.read_file("large.txt", **cursor, line_count=1)
+                pieces.append(reply["text"])
+                cursor = reply["next"]
+            self.assertEqual("".join(pieces), text)
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual(indices.call_count, 1)
+
+    def test_evicted_projection_cannot_adopt_same_content_from_a_replacement_inode(self):
+        store = self.store({"a.py": frozen("same text"), "b.py": frozen("other text")})
+        with patch.object(review_context, "MAX_CACHED_TEXT_BYTES", 1):
+            store.read_file("a.py")
+            store.read_file("b.py")
+            replacement = self.base / "replacement"
+            replacement.write_text("same text")
+            (self.root / "current").chmod(0o700)
+            os.replace(replacement, self.root / "current/a.py")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                store.read_file("a.py")
+
+    def test_cached_projection_with_a_new_hardlink_is_rejected(self):
+        store = self.store({"a.py": frozen("inside")})
+        store.read_file("a.py")
+        os.link(self.root / "current/a.py", self.base / "outside-link")
+        with self.assertRaisesRegex(ValueError, "ordinary projection"):
+            store.read_file("a.py")
+
+    def test_concurrent_first_pages_verify_and_index_the_file_once(self):
+        text = "line one\nline two\n"
+        store = self.store({"a.py": frozen(text)})
+        with patch.object(store, "_read_bytes", wraps=store._read_bytes) as reads, \
+                patch.object(review_context, "_line_starts", wraps=review_context._line_starts) as indices:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                replies = list(pool.map(lambda _: store.read_file("a.py"), range(32)))
+            self.assertTrue(all(reply["text"] == text for reply in replies))
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual(indices.call_count, 1)
+
+    def test_compact_indices_and_search_preserve_all_python_line_boundaries(self):
+        separators = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+        text = "".join("needle" + separator for separator in separators) + "last needle"
+        expected = [0]
+        for line in text.splitlines(keepends=True):
+            expected.append(expected[-1] + len(line))
+        self.assertEqual(list(review_context._line_starts(text)), expected)
+        store = self.store({"a.py": frozen(text)})
+        result = store.search("needle")
+        self.assertEqual(result["total"], len(separators) + 1)
+        self.assertEqual([row["text"] for row in result["matches"]], text.splitlines())
 
     def test_unsafe_or_conflicting_input_is_rejected_before_projection(self):
         for files in ({"../escape": frozen("x")}, {"/absolute": frozen("x")}, {"link": frozen("x", mode="120000")},
@@ -1082,6 +1176,32 @@ class ReviewContextTests(unittest.TestCase):
         self.assertFalse(receipt["audit_valid"])
         self.assertFalse(receipt["complete"])
         self.assertFalse(receipt["transport_confirmed"])
+
+    def test_transport_many_pages_share_one_index_but_still_validate_every_reply(self):
+        text = "".join(f"row {number} 中文\r\n" for number in range(200))
+        context = {"current": {"a.py": frozen(text)}, "baseline": {}}
+        log = self.base / "audit.jsonl"
+        store = self.store(context["current"], log_path=log)
+        events, cursor = [], {"start_line": 1, "start_column": 1}
+        while cursor is not None:
+            arguments = {"path": "a.py", **cursor, "line_count": 2, "char_limit": 37}
+            body = store.read_file(**arguments)
+            events.append(self.mcp_event(str(len(events)), arguments, body))
+            cursor = body["next"]
+        path = self.write_events(events)
+        with patch.object(review_context, "_line_starts", wraps=review_context._line_starts) as indices, \
+                patch.object(review_context, "_read_reply", wraps=review_context._read_reply) as replies:
+            receipt = assess_delivery(context, log, events_path=path)
+            self.assertTrue(receipt["complete"])
+            self.assertTrue(receipt["transport_confirmed"])
+            self.assertEqual(indices.call_count, 1)
+            self.assertEqual(replies.call_count, len(events))
+        corrupted = copy.deepcopy(events)
+        corrupted[0]["update"]["rawOutput"]["result"]["structuredContent"]["text"] = "forged"
+        with patch.object(review_context, "_line_starts", wraps=review_context._line_starts) as indices:
+            receipt = assess_delivery(context, log, events_path=self.write_events(corrupted))
+            self.assertFalse(receipt["complete"])
+            self.assertEqual(indices.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,7 @@ class ModelSettingsTests(unittest.TestCase):
             self.assertEqual(options["max_request_chars"], 1_048_576)
             self.assertIsNone(options["startup_metadata_path"])
             self.assertEqual(options["environment"]["CLARITY_CONTEXT_ROOT"], str(view))
+            self.assertEqual(options["environment"]["CODEX_PATH"], "owner-codex")
             configuration = json.loads(options["environment"]["CODEX_CONFIG"])
             self.assertEqual(configuration["sandbox_mode"], "read-only")
             self.assertFalse(configuration["features"]["shell_tool"])
@@ -125,6 +126,34 @@ class ModelSettingsTests(unittest.TestCase):
         self.assertIs(observed["context"], context)
         self.assertFalse(observed["view"].exists())
 
+    def test_codex_discovered_binary_does_not_override_adapter_default(self):
+        """test_codex_discovered_binary_does_not_override_adapter_default() 核对旧发现路径不会变成主动指定的执行程序。"""
+        config = {"agent": "codex", "agent_command": ["adapter"], "agent_bin": "/discovered/old-codex",
+                  "codex_bin": None, "model": "owner-model", "timeout": 43}
+        for context in (None, {"current": {}, "baseline": {}}):
+            with self.subTest(context=context), \
+                    patch.dict(os.environ, {"CODEX_PATH": "/another/session/codex"}, clear=True), \
+                    patch("acp_model.AcpModel") as adapter:
+                adapter.return_value.run.return_value = {"accepted": True}
+                result = ModelClient(config).run("prompt", {}, Path("stage/attempt"), context=context)
+                options = adapter.call_args.kwargs
+            self.assertEqual(result, {"accepted": True})
+            self.assertNotIn("CODEX_PATH", options["environment"])
+            self.assertEqual(adapter.call_args.args[1:3], ("owner-model", 43))
+            self.assertEqual(config["agent_bin"], "/discovered/old-codex")
+            self.assertIsNone(config["codex_bin"])
+
+    def test_codex_explicit_binary_overrides_adapter_in_closed_and_context_stages(self):
+        """test_codex_explicit_binary_overrides_adapter_in_closed_and_context_stages() 保留用户专门指定的本机执行程序。"""
+        for context in (None, {"current": {}, "baseline": {}}):
+            with self.subTest(context=context), patch.dict(os.environ, {}, clear=True), \
+                    patch("acp_model.AcpModel") as adapter:
+                adapter.return_value.run.return_value = {"accepted": True}
+                ModelClient({"agent": "codex", "agent_command": ["adapter"],
+                             "agent_bin": "/discovered/codex", "codex_bin": "/owner/custom-codex"}).run(
+                    "prompt", {}, Path("stage/attempt"), context=context)
+                self.assertEqual(adapter.call_args.kwargs["environment"]["CODEX_PATH"], "/owner/custom-codex")
+
     def test_pi_context_does_not_force_a_provider_and_cleans_view_after_failure(self):
         """test_pi_context_does_not_force_a_provider_and_cleans_view_after_failure() 保留 Pi 的模型选择并回收失败回合。"""
         observed = {}
@@ -148,6 +177,7 @@ class ModelSettingsTests(unittest.TestCase):
             self.assertEqual(Path(environment["CLARITY_CONTEXT_LOG"]).name, "context-access.jsonl")
             self.assertEqual(Path(environment["PI_ACP_PI_COMMAND"]).name, "pi_entry.py")
             self.assertNotIn("CODEX_CONFIG", environment)
+            self.assertNotIn("CODEX_PATH", environment)
             self.assertEqual(options["instructions"], _CONTEXT_INSTRUCTIONS)
             raise RuntimeError("synthetic failed stage")
 
@@ -178,6 +208,7 @@ class ModelSettingsTests(unittest.TestCase):
             self.assertEqual(options["instructions"], _INSTRUCTIONS)
             self.assertEqual(options["startup_metadata_path"], ("piAcp", "startupInfo") if agent == "pi" else None)
             self.assertNotIn("CLARITY_CONTEXT_ROOT", options["environment"])
+            self.assertNotIn("CODEX_PATH", options["environment"])
 
     def test_closed_feedback_keeps_material_isolation_for_every_agent(self):
         feedback = lambda text: "Correct the response format."

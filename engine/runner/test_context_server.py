@@ -186,8 +186,11 @@ class ContextServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("value = 7", self.audit.read_text())
         self.assertNotIn("a.*b", self.audit.read_text())
         path = self.view / "current/src/app.py"
+        original = path.stat()
         path.chmod(0o600)
         path.write_text("value = 8\nneedle = 'a.*b'\n")
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        path.chmod(original.st_mode & 0o777)
         result = await self.session.call_tool("read_file", {"path": "src/app.py"})
         self.assertTrue(result.isError)
         self.assertNotIn("value = 8", str(result))

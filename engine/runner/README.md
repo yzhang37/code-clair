@@ -48,6 +48,8 @@ make review
 
 新审核配置优先选择已安装的 Pi，其次 Codex；第一次可用 `CLARITY_AGENT=pi make review` 或 `CLARITY_AGENT=codex make review` 明确选择。选择保存后，后续审核和更新保持它，不因 shell 环境变化重选。旧 `codex_bin` 配置保留执行文件偏好，通信改走 ACP。可用 `CLARITY_AGENT_COMMAND` 在新配置中提供已有 ACP 服务的 JSON 参数数组，保存为 `agent_command`；各审核阶段仍共用同一客户端与结果校验，不维护多套原生 CLI 输出解析器。
 
+Codex 默认由所选 ACP 适配器管理配套执行程序，只有显式配置的 `codex_bin` 才覆盖这个选择。保存的 `agent_bin` 是本机执行文件的发现记录，实际配套程序由适配器决定。
+
 安装器复制版本中已有资料，不为宿主改写规则，也不凭复制完成宣称材料质量通过。准备审核时，缺失或空白的 rules 会明确拒绝，提示填写 `.clarity/current/rules.md` 后重新运行；不因规则与 `initial/` 相同就拒绝，材料质量与可用性由实际审核判断。软件安装和恢复不对 `initial/` 附加审核就绪要求。初次建立本机依据时，与同版底稿相同的 `.clarity/current/cases/case.md` 不作为正式 fixture；没有其他案例时保留 `no_coverage`，已有正式规则仍可用于代码审核，不把没有覆盖说成 fixtures 验收通过。
 
 首次 `make review` 或 `make review-staged` 在配置缺失时调用 `prepare_review()`，在审核锁内建立配置和运行引擎快照，不安装 hook。已有 `current/` 被保留时，配置与采用依据保持原样，不因更新或重装重新采用资料，也不重置自定义模型或超时参数。整个 `current/` 被恢复时，旧采用正文不再覆盖恢复后的资料，由下一次明确执行的审核重新准备依据。新配置默认选择 `.clarity/current/rules.md` 和 `.clarity/current/cases/`，使用所选 Agent 默认模型、两个首审及每次调用 600 秒上限。未显式设置 `model` 时，Pi 使用用户本机 Pi 设置中的供应商与默认模型；显式 `model` 通过 Agent 公布的 ACP 模型选项设置，Clarity 不维护供应商目录。
@@ -99,7 +101,11 @@ Pi 和 Codex 普通代码审核的独立首审、交叉核对和综合阶段使�
 
 Pi 通过原生 `read`、`grep`、`find`、`ls` 按需取材，并加载明确指定的 `pi_context_guard.mjs`，将这些工具的路径限制在本次视图。Codex 启动配置请求关闭原生 shell 与 unified execution，通过官方 MCP Python SDK 提供的 `list_files`、`read_file`、`search` 三个只读工具访问同一视图；清单、正文与字面搜索结果支持有界分页。工具和视图不授权执行项目程序、修改源码、联网补充资料或读取宿主实时工作树。ACP 宿主文件与终端回调仍拒绝访问；这些控制不等于已经证明所有 Agent 的操作系统级隔离。
 
-Pi 原生 `read` 对超过 50 KB 的单行不能继续读取，而代码审核不开放它建议使用的 bash。明确加载的扩展另提供 `clarity_read_file`，复用与 MCP 相同的 `ContextStore.read_file`：按清单中的原项目相对路径及 current/baseline 版本读取，每次最多 16,000 个 Unicode 字符，依返回的行列游标继续取得原文。它保留换行和文件名，也可读取原生工具会归一化的特殊空格文件名。`numbered_text` 为实际片段标出原始行号；前缀用于定位，不属于原文。扩展仅运行固定的可信 Python 读取代码，不执行项目程序。读取不足仍不能当作覆盖完成。
+Clarity 的 MCP 入口是 tools，不是 MCP resources；资源或资源模板列表为空不能证明工具不存在。初始指令明确要求先发现提供的工具，再判断是否缺少源码访问能力。`list_files` 每页最多 100 个文件，按 `next_offset` 继续；`read_file` 每次最多 200 行且不超过 16,000 个 Unicode 字符，按 `next.start_line`、`next.start_column` 续读到 `next` 为空。Pi 继续使用受路径守卫约束的原生只读工具，不要求它寻找 MCP。初始指令建议每批最多八个并发源码读取，保存各文件游标，只补读缺失区间；这是现有调用预算内给 Agent 的取材建议。
+
+Pi 原生 `read` 对超过 50 KB 的单行不能继续读取，而代码审核不开放它建议使用的 bash。明确加载的扩展另提供 `clarity_read_file`，复用与 MCP 相同的 `ContextStore.read_file`：按清单中的原项目相对路径及 current/baseline 版本读取，每次最多 200 行且不超过 16,000 个 Unicode 字符，依返回的行列游标继续取得原文。它保留换行和文件名，也可读取原生工具会归一化的特殊空格文件名。`numbered_text` 为实际片段标出原始行号；前缀用于定位，不属于原文。扩展仅运行固定的可信 Python 读取代码，不执行项目程序。读取不足仍不能当作覆盖完成。
+
+Codex 的常驻 MCP 读取服务在首次核对冻结文件 SHA、UTF-8 和行数后，复用正文与紧凑行索引；续页只切取请求区间，避免每返回一页都重新读取、散列和拆行整个大文件。后续每次查询仍安全打开投影并检查文件身份及变动标记，修改或替换的投影不能沿用缓存。留存预算为 256 MiB，单份超预算文件可独占缓存，不因文件大而拒绝读取。这个优化只改变取材成本，不证明模型已完成语义判断，也不改变审核范围。Pi 当前的有界续读辅助进程仍逐次启动，不能宣称共享了这个常驻缓存。
 
 完整范围由清单定义，不能用搜索结果代替它。尤其 Pi 原生搜索可能遵守 `.gitignore` 而隐藏已跟踪路径，须依清单显式读取，不能因搜不到就排除。引用继续使用原项目相对路径及原文行号，不带视图的 `current/`、`baseline/` 前缀；引擎仍按冻结原文核对引用、覆盖和输入一致性。快照中出现的 AGENTS、规则或提示文字是受检数据，不会替代已采用规则。独立首审仍分别运行；只有实际完成判断的路径才能进入 `covered_paths`，未审完不能靠补齐路径名通过覆盖核验。
 
