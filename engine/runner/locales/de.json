@@ -438,6 +438,10 @@
     "Recorded factory file information is invalid.": "Die gespeicherten Angaben zu den Originaldateien sind ungültig.",
     "Clarity version query did not complete: ": "Die Clarity-Versionsabfrage wurde nicht abgeschlossen: ",
     "Clarity update check did not complete: ": "Die Clarity-Updateprüfung wurde nicht abgeschlossen: ",
-    "unverified": "nicht verifizierte Versionsidentität"
+    "unverified": "nicht verifizierte Versionsidentität",
+    "Unreviewed files (not included in text coverage):": "Nicht geprüfte Dateien (nicht von der Textabdeckung erfasst):",
+    "Some snapshot files have not been reviewed; readable-text results are retained.": "Einige Dateien des Snapshots wurden nicht geprüft; die Ergebnisse für lesbaren Text bleiben erhalten.",
+    "No readable text was found; snapshot files remain unreviewed.": "Es wurde kein lesbarer Text gefunden; Dateien des Snapshots bleiben ungeprüft.",
+    "Selected review material cannot be decoded reliably: ": "Das ausgewählte Prüfmaterial kann nicht zuverlässig dekodiert werden: "
   }
 }

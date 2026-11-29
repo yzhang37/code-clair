@@ -438,6 +438,10 @@
     "Recorded factory file information is invalid.": "登記的原廠檔案資訊無效。",
     "Clarity version query did not complete: ": "Clarity 版本查詢未完成：",
     "Clarity update check did not complete: ": "Clarity 更新檢查未完成：",
-    "unverified": "未核實發行身分"
+    "unverified": "未核實發行身分",
+    "Unreviewed files (not included in text coverage):": "未審核檔案（不計入文字涵蓋範圍）：",
+    "Some snapshot files have not been reviewed; readable-text results are retained.": "部分快照檔案尚未審核；已保留可讀文字的審核結果。",
+    "No readable text was found; snapshot files remain unreviewed.": "未找到可讀文字；快照檔案仍未審核。",
+    "Selected review material cannot be decoded reliably: ": "所選審核資料無法可靠解碼："
   }
 }

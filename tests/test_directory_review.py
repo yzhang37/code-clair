@@ -3,6 +3,7 @@
 确定性 ACP 服务只验证取材、输入冻结和配置保持，不认证真实模型的语义判断。
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,65 @@ class DirectoryReviewTests(unittest.TestCase):
         self.assertFalse(self.calls())
         self.assertEqual(self.directory_state(self.rule.parent), current)
         self.assertFalse((self.host / '.git').exists())
+
+    def test_unreviewed_resources_do_not_prevent_text_stages_or_become_full_approval(self):
+        self.fill_rules()
+        (self.host / 'identity.py').write_text('def identity(value):\n    return value\n')
+        image = self.host / 'logo.bmp'
+        image.write_bytes(b'BM\x00\x00unreviewed image')
+        (self.host / 'legacy.txt').write_bytes('旧编码'.encode('gbk'))
+        completed = self.run_command(['make', 'review'], check=False)
+        report, directory = self.report(completed)
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(report['status'], 'incomplete')
+        self.assertEqual(report['code_review_status'], 'clear')
+        self.assertEqual(report['covered_paths'], ['identity.py'])
+        unreviewed = report['unreviewed_files']['current']
+        self.assertEqual(set(unreviewed), {'logo.bmp', 'legacy.txt'})
+        source = json.loads((directory / 'input.json').read_text())
+        self.assertEqual(source['unreviewed_files'], report['unreviewed_files'])
+        calls = [call for call in self.calls() if call['method'] == 'session/prompt']
+        self.assertEqual(len(calls), 5)
+        for call in calls:
+            if not call['health']:
+                self.assertEqual(call['packet']['unreviewed_files'], report['unreviewed_files'])
+                self.assertEqual(set(call['context']['current']), {'identity.py'})
+        # 未审资源虽不投影给模型，其原始字节变化仍必须使整轮快照身份改变。
+        image.write_bytes(b'BM\x00\x00changed image')
+        changed = self.run_command(['make', 'review'], check=False)
+        next_report, _ = self.report(changed)
+        self.assertNotEqual(next_report['snapshot_id'], report['snapshot_id'])
+        self.assertNotEqual(next_report['unreviewed_files']['current']['logo.bmp']['oid'], unreviewed['logo.bmp']['oid'])
+        self.assertEqual(next_report['status'], 'incomplete')
+
+    def test_only_unreviewed_resources_are_incomplete_without_a_model(self):
+        (self.host / 'image.bmp').write_bytes(b'BM\x00\x00resource')
+        for key in ('CLARITY_AGENT', 'CLARITY_AGENT_COMMAND'):
+            self.environment.pop(key, None)
+        self.environment['CLARITY_PYTHON'] = str(self.root / 'must-not-bootstrap-python')
+        completed = self.run_command(['make', 'review'], check=False)
+        report, directory = self.report(completed)
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(report['status'], 'incomplete')
+        self.assertEqual(report['covered_paths'], [])
+        self.assertIn('image.bmp', report['unreviewed_files']['current'])
+        self.assertEqual(json.loads((directory / 'input.json').read_text())['files'], {})
+        self.assertFalse(self.calls())
+
+    def test_bom_identified_text_keeps_raw_identity_and_has_no_unreviewed_gap(self):
+        self.fill_rules()
+        text = 'def identity(value):\n    return value\n'
+        raw = text.encode('utf-16')
+        (self.host / 'wide.py').write_bytes(raw)
+        completed = self.run_command(['make', 'review'])
+        report, directory = self.report(completed)
+        source = json.loads((directory / 'input.json').read_text())
+        self.assertEqual(report['status'], 'clear')
+        self.assertNotIn('unreviewed_files', report)
+        self.assertEqual(source['files']['wide.py'], 'sha256:' + hashlib.sha256(raw).hexdigest())
+        for call in (call for call in self.calls() if call['method'] == 'session/prompt'):
+            if not call['health']:
+                self.assertEqual(call['context']['current'], {'wide.py': text})
 
     def test_nested_unicode_files_and_saved_preferences_are_preserved(self):
         self.fill_rules()

@@ -438,6 +438,10 @@
     "Recorded factory file information is invalid.": "記録された配布元ファイル情報が無効です。",
     "Clarity version query did not complete: ": "Clarity のバージョン照会が完了しませんでした：",
     "Clarity update check did not complete: ": "Clarity の更新確認が完了しませんでした：",
-    "unverified": "未検証のリリース識別情報"
+    "unverified": "未検証のリリース識別情報",
+    "Unreviewed files (not included in text coverage):": "未レビューのファイル（テキストの確認範囲に含まれません）:",
+    "Some snapshot files have not been reviewed; readable-text results are retained.": "スナップショット内に未レビューのファイルがあります。読み取れるテキストのレビュー結果は保持されています。",
+    "No readable text was found; snapshot files remain unreviewed.": "読み取れるテキストが見つかりませんでした。スナップショット内のファイルは未レビューのままです。",
+    "Selected review material cannot be decoded reliably: ": "選択したレビュー資料を確実にデコードできません: "
   }
 }

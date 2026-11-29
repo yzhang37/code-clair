@@ -438,6 +438,10 @@
     "Recorded factory file information is invalid.": "登记的原厂文件信息无效。",
     "Clarity version query did not complete: ": "Clarity 版本查询未完成：",
     "Clarity update check did not complete: ": "Clarity 更新检查未完成：",
-    "unverified": "未核实发布身份"
+    "unverified": "未核实发布身份",
+    "Unreviewed files (not included in text coverage):": "未审核文件（不计入文本覆盖）：",
+    "Some snapshot files have not been reviewed; readable-text results are retained.": "部分快照文件尚未审核；已保留可读文本的审核结果。",
+    "No readable text was found; snapshot files remain unreviewed.": "未找到可读文本；快照文件仍未审核。",
+    "Selected review material cannot be decoded reliably: ": "所选审核资料无法可靠解码："
   }
 }

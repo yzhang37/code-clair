@@ -24,6 +24,7 @@ from model_common import ModelFailure
 from model import agent_settings, create_model, model_config
 from install import engine_sources, engine_digest, ENGINE_BASIS_ROOT, InstallError, local_basis, prepare_review, review_location
 from directory_snapshot import read_snapshot
+from source_content import decode_source
 
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -90,8 +91,13 @@ def tree_id(repo, target):
     return value.decode().strip()
 
 
-def read_tree(repo, tree):
-    """read_tree() 读取完整树，不以 diff 筛选文件，也不跟随候选仓库的符号链接。"""
+def read_tree(repo, tree, *, unreviewed=None):
+    """read_tree() 遍历完整树，冻结可可靠解码的正文及未审核普通文件的原始对象身份。
+
+    代码审核显式传入收集表，使二进制或未知编码只成为范围缺口，不阻断其他源码。
+    未传收集表的调用方仍要求完整文本；真实 Git 读取故障及不支持的对象类型继续失败。
+    不以 diff 筛选文件，不猜测编码，也不跟随候选仓库的符号链接。
+    """
     files = {}
     if tree is None:
         return files
@@ -108,13 +114,15 @@ def read_tree(repo, tree):
         if mode not in {"100644", "100755"}:
             raise Incomplete(tr('Review of this Git file type is not supported: ') + path + "（mode=" + mode + "）")
         data = git(repo, "cat-file", "blob", oid)
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise Incomplete(tr('Non-UTF-8 files need an explicitly supported review method: ') + path) from error
-        if "\0" in text:
-            raise Incomplete(tr('Semantic review of binary files is not supported: ') + path)
+        text, encoding = decode_source(data)
+        if text is None:
+            if unreviewed is None:
+                raise Incomplete(tr('Non-UTF-8 files need an explicitly supported review method: ') + path)
+            unreviewed[path] = {"oid": oid, "mode": mode, "reason": encoding}
+            continue
         files[path] = {"oid": oid, "mode": mode, "text": text}
+        if encoding != "utf-8":
+            files[path]["encoding"] = encoding
     return files
 
 
@@ -930,6 +938,12 @@ def render(report, directory):
         lines += ["Excluded from this directory snapshot:"]
         lines += ["- " + path + ": " + reason for path, reason in report["excluded_paths"].items()]
         lines.append("")
+    if report.get("unreviewed_files"):
+        lines += [tr('Unreviewed files (not included in text coverage):')]
+        for version, files in report["unreviewed_files"].items():
+            lines += ["- [" + version + "] `" + path + "`: " + entry["reason"]
+                      for path, entry in files.items()]
+        lines.append("")
     for issue in report["findings"]:
         if issue["category"] != report["current_category"]:
             continue
@@ -964,13 +978,27 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
     if config.get("engine_digest") != actual_engine:
         raise Incomplete(tr('Runtime engine differs from the installed version; verify and reinstall before using candidate changes as approval'))
     directory_mode = directory_input is not None
+    unreviewed_files = {"current": {}, "baseline": {}}
     if directory_mode:
         current_tree, baseline_tree = "sha256:" + digest(directory_input), None
         current, before = directory_input["files"], {}
+        unreviewed_files["current"] = directory_input.get("unreviewed", {})
     else:
         current_tree, baseline_tree = tree_id(repo, target), tree_id(repo, baseline)
-        current, before = read_tree(repo, current_tree), read_tree(repo, baseline_tree)
+        current = read_tree(repo, current_tree, unreviewed=unreviewed_files["current"])
+        before = read_tree(repo, baseline_tree, unreviewed=unreviewed_files["baseline"])
+        selections = ((config.get("basis_selections") or config.get("basis", []))
+                      if config.get("basis_source") != "local" else [])
+        # 规则及案例不能因解码失败从采用集合消失，或被误报为一次正常删除。
+        for files in unreviewed_files.values():
+            for path in files:
+                if any(path == selected or path.startswith(selected.rstrip("/") + "/")
+                       for selected in selections):
+                    raise Incomplete(tr('Selected review material cannot be decoded reliably: ') + path)
     if not current:
+        if any(unreviewed_files.values()):
+            return unreviewed_only_review(repo, state, unreviewed_files, tree=current_tree,
+                                          baseline=baseline_tree, directory_input=directory_input)
         raise Incomplete(tr('Review target has no tracked text; it cannot pass automatically'))
     local_materials = None
     if config.get("basis_source") == "local":
@@ -1005,6 +1033,8 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         identity["local_materials"] = local_materials
     if directory_mode:
         identity["excluded_paths"] = directory_input["excluded"]
+    if any(unreviewed_files.values()):
+        identity["unreviewed_files"] = unreviewed_files
     snapshot = digest(identity)
     directory = state / "runs" / snapshot
     directory.mkdir(parents=True, exist_ok=True)
@@ -1028,6 +1058,14 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         packet["baseline_changed_files"] = {p: numbered(f["text"]) for p, f in baseline_changed.items()}
     if directory_mode:
         packet["excluded_paths"] = directory_input["excluded"]
+    if any(unreviewed_files.values()):
+        packet["unreviewed_files"] = unreviewed_files
+        packet["input_limits"] = (
+            "The unreviewed_files are frozen snapshot entries without readable text. They are not in text coverage. "
+            "Review all supplied readable text and retain supported findings. Do not claim the contents of an "
+            "unreviewed file were checked or infer those contents from its name. If a conclusion depends on "
+            "missing content, state the uncertainty; do not invent evidence. The caller retains the overall "
+            "unreviewed scope and will not turn a readable-text verdict into full-snapshot approval.")
     if context is None and len(json.dumps(packet, ensure_ascii=False).encode()) > 1_500_000:
         raise Incomplete(tr('Complete snapshot exceeds this trial entry input capacity; batching must be implemented first; nothing was truncated or automatically passed'))
     model = create_model(resolved_model)
@@ -1200,6 +1238,15 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
             issue["origin"] = "uncertain"
             issue["baseline_line"] = 0
         result["excluded_paths"] = directory_input["excluded"]
+    if any(unreviewed_files.values()):
+        # 模型的文本结论与发现原样保留；原文缺口不借覆盖表或 clear 字样变成整仓库批准。
+        result["unreviewed_files"] = unreviewed_files
+        result["code_review_status"] = result["status"]
+        if result["status"] != "incomplete":
+            reason = tr('Some snapshot files have not been reviewed; readable-text results are retained.')
+            result["status"] = "incomplete"
+            result["summary"] = result["summary"] + "\n\n" + reason
+            result["incomplete_reason"] = reason
     save(directory / "result.json", result)
     save(state / "latest.json", {"run": str(directory), "snapshot_id": snapshot, "status": result["status"],
                                 "target_repository": repository})
@@ -1215,11 +1262,41 @@ def response_text(args):
     return text
 
 
+def unreviewed_only_review(repo, state, unreviewed_files, *, tree=None, baseline=None, directory_input=None):
+    """unreviewed_only_review() 保存只有未审核资源的输入，不启动模型或把无文本算作通过。
+
+    调用方已持有审核锁；原始对象或字节散列进入快照身份，内容变化不会复用旧的未运行结果。
+    """
+    repository = repository_identity(repo, [], directory=directory_input is not None)
+    identity = {"tree": tree, "baseline": baseline, "target_repository": repository,
+                "unreviewed_files": unreviewed_files}
+    if directory_input is not None:
+        identity["directory_input"] = directory_input
+    snapshot = digest(identity)
+    directory = state / "runs" / snapshot
+    reason = tr('No readable text was found; snapshot files remain unreviewed.')
+    report = {"status": "incomplete", "snapshot_id": snapshot, "findings": [], "covered_paths": [],
+              "current_category": "", "summary": reason, "incomplete_reason": reason,
+              "unreviewed_files": unreviewed_files}
+    if directory_input is not None:
+        report["excluded_paths"] = directory_input["excluded"]
+    save(directory / "input.json", {**identity, "files": {}, "basis": []})
+    save(directory / "result.json", report)
+    save(state / "latest.json", {"run": str(directory), "snapshot_id": snapshot,
+                                 "status": "incomplete", "target_repository": repository})
+    render(report, directory)
+    return 2
+
+
 def empty_directory_review(repo, state, inputs):
     """empty_directory_review() 正常结束没有待审文本的请求，不启动模型或伪造代码通过。
 
     单独保存未运行状态，避免旧的通过或问题指针冒充本次结果；发行 current 不参与改写。
     """
+    if inputs.get("unreviewed"):
+        with run_lock(state):
+            return unreviewed_only_review(repo, state, {"current": inputs["unreviewed"], "baseline": {}},
+                                          directory_input=inputs)
     repository = repository_identity(repo, [], True, directory=True)
     snapshot = digest({"target_repository": repository, "directory_input": inputs})
     directory = state / "runs" / snapshot

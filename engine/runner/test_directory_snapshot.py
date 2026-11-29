@@ -1,6 +1,7 @@
 """test_directory_snapshot.py 用普通目录核对直接取材、排除范围和快照变化。"""
 
 import hashlib
+import codecs
 import os
 from pathlib import Path
 import tempfile
@@ -97,13 +98,59 @@ class DirectorySnapshotTests(unittest.TestCase):
         (self.root / "outside-link.txt").symlink_to(outside)
         (self.root / "directory-link").symlink_to(outside.parent, target_is_directory=True)
         self.write("image.bin", b"\x00binary")
-        self.write("legacy.txt", b"\xff\xfelegacy")
+        self.write("legacy.txt", b"\xff\xfe\x00\xd8")
         self.write("code.py", b"value = 1\n")
         snapshot = read_snapshot(self.root)
         self.assertEqual(set(snapshot["files"]), {"code.py"})
         self.assertEqual(snapshot["excluded"], {".gitignore": "symbolic_link", "outside-link.txt": "symbolic_link", "directory-link": "symbolic_link",
                                                   "image.bin": "binary_or_non_utf8", "legacy.txt": "binary_or_non_utf8"})
+        self.assertEqual(set(snapshot["unreviewed"]), {"image.bin", "legacy.txt"})
+        for name, record in snapshot["unreviewed"].items():
+            self.assertEqual(record, {"oid": "sha256:" + hashlib.sha256((self.root / name).read_bytes()).hexdigest(),
+                                      "mode": "100644", "reason": "binary_or_non_utf8"})
         self.assertEqual(outside.read_text(), "OUTSIDE_MUST_NOT_BE_READ")
+
+    def test_explicit_unicode_bom_decodes_text_but_identity_uses_original_bytes(self):
+        text = "value = '中文'\r\n"
+        for name, raw, encoding in (("utf16.py", text.encode("utf-16"), "utf-16"),
+                                    ("utf32.py", text.encode("utf-32"), "utf-32")):
+            self.write(name, raw)
+            snapshot = read_snapshot(self.root)
+            self.assertEqual(snapshot["files"][name], {"text": text, "encoding": encoding,
+                             "oid": "sha256:" + hashlib.sha256(raw).hexdigest(), "mode": "100644"})
+
+    def test_gitignore_remains_utf8_even_when_source_supports_explicit_unicode_bom(self):
+        self.write(".gitignore", "dist/\n".encode("utf-16"))
+        with self.assertRaisesRegex(ValueError, ".gitignore is not UTF-8"):
+            read_snapshot(self.root)
+
+    def test_capacity_crossing_unicode_code_unit_does_not_exclude_text(self):
+        samples = ("中文".encode("utf-8"), "中文".encode("utf-16"),
+                   "中文".encode("utf-32"), codecs.BOM_UTF32_BE + "中文".encode("utf-32-be"))
+        for raw in samples:
+            for limit in (1, len(raw) - 2):
+                with self.subTest(raw=raw, limit=limit):
+                    self.write("code.py", raw)
+                    with self.assertRaisesRegex(ValueError, "capacity"):
+                        read_snapshot(self.root, max_bytes=limit)
+
+    def test_unreviewed_identity_includes_bytes_beyond_the_text_read_limit(self):
+        raw = b"\0" + b"x" * 100_000
+        path = self.write("resource.bin", raw)
+        first = read_snapshot(self.root, max_bytes=16)
+        self.assertEqual(first["unreviewed"]["resource.bin"]["oid"], "sha256:" + hashlib.sha256(raw).hexdigest())
+        path.write_bytes(raw[:-1] + b"y")
+        second = read_snapshot(self.root, max_bytes=16)
+        self.assertEqual(first["excluded"], second["excluded"])
+        self.assertNotEqual(first["unreviewed"], second["unreviewed"])
+
+    def test_unreviewed_file_changing_during_hash_does_not_form_a_snapshot(self):
+        self.write("resource.bin", b"\0" + b"x" * 100_000)
+        before = SimpleNamespace(st_size=100_001, st_mtime_ns=1, st_mode=0o100644)
+        after = SimpleNamespace(st_size=100_001, st_mtime_ns=2, st_mode=0o100644)
+        with patch("directory_snapshot.os.fstat", side_effect=[before, after]):
+            with self.assertRaisesRegex(ValueError, "changed while it was being read"):
+                read_snapshot(self.root, max_bytes=16)
 
     def test_snapshot_changes_when_text_mode_or_selected_paths_change(self):
         code = self.write("code.py", b"value = 1\n")
