@@ -158,7 +158,7 @@ def basis_files(repo: Path, requested: list[str]) -> list[str]:
 
     目录按相对路径展开并去重，忽略占位文件及空文件；不扫描 proposals 或共享 knowledge。
     固定的 .clarity/engine 目录承载流程和元原则，显式选择或父目录展开都不能把它变成产品标准。
-    文本是否仍是填写说明、规则是否适用，留给健康检查判断，本层不作语义通过承诺。
+    材料编写质量由显式质量入口检查；规则能否支持本次代码判断由实际审核说明，本层不作语义通过承诺。
     """
     selections = requested or list(DEFAULT_BASIS_SELECTIONS)
     collected: set[str] = set()
@@ -235,9 +235,9 @@ def local_basis(repo: Path, selections: list[str], ignored=None) -> dict[str, di
     扫描与散列随选中路径及其正文总量增长，单次冻结的正文上限与审核输入容量一致。
     """
     result, size = {}, 0
-    template = Path(__file__).resolve().parents[2] / "initial/cases/case.md"
-    untouched_case = template.read_bytes() if template.is_file() else None
     if ignored is None:
+        template = Path(__file__).resolve().parents[2] / "initial/cases/case.md"
+        untouched_case = template.read_bytes() if template.is_file() else None
         ignored = ({".clarity/current/cases/case.md": hashlib.sha256(untouched_case).hexdigest()}
                    if untouched_case is not None else {})
     for selection in selections:
@@ -276,8 +276,8 @@ def prepare_review(repo: Path, project: Path | None = None) -> None:
     """prepare_review() 在明确审核时准备缺失或已失效的资料采用记录，不安装提交 hook。
 
     调用方须持有 running.lock；完整配置原样保留，避免把本轮候选重新采用。
-    整个 current 重建后只清除旧采用关系并保留模型偏好，本次明确审核才采用当前本机原文。
-    Git 的历史资料不覆盖此次采用；后续改写仍作为候选核对，资料能否使用由实际审核判断。
+    整个 current 重建后只清除旧采用关系并保留模型偏好，本次明确审核才采用当前本机规则原文。
+    首次代码任务不读取案例或其底稿；Git 历史不覆盖此次采用，后续改写也不自动替换正式规则。
     """
     _, state, _ = review_location(repo)
     config_path = state / "config.json"
@@ -287,11 +287,10 @@ def prepare_review(repo: Path, project: Path | None = None) -> None:
     if not previous.get("basis_reset") and (previous.get("basis_selections") or previous.get("basis")):
         return
     project = (project or repo).resolve()
-    selections = [(project / name).relative_to(repo).as_posix() for name in DEFAULT_BASIS_SELECTIONS]
+    selections = [(project / DEFAULT_BASIS_SELECTIONS[0]).relative_to(repo).as_posix()]
+    cases_root = (project / DEFAULT_BASIS_SELECTIONS[1]).relative_to(repo).as_posix() + "/"
     rules = project / ".clarity/current/rules.md"
-    case_template = project / ".clarity/initial/cases/case.md"
-    ignored = ({selections[1] + "/case.md": hashlib.sha256(case_template.read_bytes()).hexdigest()}
-               if case_template.is_file() else {})
+    ignored = {}
     materials = local_basis(repo, selections, ignored)
     if not rules.is_file() or not materials.get(selections[0], {}).get("text", "").strip():
         raise InstallError(tr('First review needs project rules. Fill .clarity/current/rules.md, then run make review again.'))
@@ -305,11 +304,12 @@ def prepare_review(repo: Path, project: Path | None = None) -> None:
                               agent_bin=previous.get("agent_bin"),
                               model=previous.get("model"), reviewers=previous.get("reviewers", 2),
                               timeout=previous.get("timeout", 600))
-    install(args, with_hook=False, adopted_local=materials, ignored_local=ignored, preserved_config=preserved)
+    install(args, with_hook=False, adopted_local=materials, ignored_local=ignored, preserved_config=preserved,
+            cases_root=cases_root)
 
 
 def install(args: argparse.Namespace, *, with_hook=True, adopted_local=None, ignored_local=None,
-            preserved_config=None) -> None:
+            preserved_config=None, cases_root=None) -> None:
     """install() 核对完整输入后保存外部引擎及配置，仅显式启用时写入 pre-commit。
 
     引擎放在调用方选定的本机状态目录，独立于候选内容；不修改资料、Git 配置或业务代码。
@@ -323,7 +323,7 @@ def install(args: argparse.Namespace, *, with_hook=True, adopted_local=None, ign
         check_hook_ownership(hooks_dir)
     source_root = Path(__file__).resolve().parent.parent
     files = {name: path.read_bytes() for name, path in engine_sources(source_root).items()}
-    # 首次手动审核允许尚无案例目录；仍在配置保留完整选择边界，以便后续新增案例作为候选进入。
+    # 首次手动审核只准备本次所需规则；旧显式安装的资料选择仍按原配置保留。
     requested = args.basis if with_hook else [name for name in args.basis if (repo / name).exists()]
     adopted_basis = basis_files(repo, requested)
     settings = agent_settings({**(preserved_config or {}),
@@ -360,7 +360,7 @@ def install(args: argparse.Namespace, *, with_hook=True, adopted_local=None, ign
                                   for name, entry in adopted_local.items()}
         config["basis_ignored"] = ignored_local or {}
     if not with_hook:
-        config["cases_root"] = args.basis[1].rstrip("/") + "/"
+        config["cases_root"] = cases_root or DEFAULT_BASIS_SELECTIONS[1] + "/"
     config_bytes = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     original_hooks = {name: ((hooks_dir / name).read_bytes(), stat.S_IMODE((hooks_dir / name).stat().st_mode))
                       for name in HOOK_NAMES if with_hook and (hooks_dir / name).exists()}

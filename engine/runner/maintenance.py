@@ -20,7 +20,7 @@ from model import ADAPTER_FILES, agent_settings, model_config
 
 
 ENGINE = Path(__file__).resolve().parents[1]
-STAGES = ("rules-quality", "fixtures-quality", "rules-regression")
+STAGES = ("fixtures-quality", "rules-quality", "rules-regression")
 EXIT_STATUS = {0: "passed", 1: "failed", 2: "incomplete"}
 
 
@@ -147,8 +147,8 @@ def maintain(repo, config_path, state):
                                     "frozen": frozen, "input_errors": list(report["input_errors"])})
     save(directory / "result.json", report)
     checks = directory / "checks"
-    calls = [(lambda: check_materials(repo, config_path, checks, "rules"), "latest-quality-rules.json"),
-             (lambda: check_materials(repo, config_path, checks, "fixtures"), "latest-quality-fixtures.json"),
+    calls = [(lambda: check_materials(repo, config_path, checks, "fixtures"), "latest-quality-fixtures.json"),
+             (lambda: check_materials(repo, config_path, checks, "rules"), "latest-quality-rules.json"),
              (lambda: check_rules(repo, config_path, checks), "latest-rules-check.json")]
     for stage, (call, pointer_name) in zip(report["stages"], calls):
         stage["status"] = "running"

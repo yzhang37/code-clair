@@ -148,7 +148,7 @@ real_materials = maintenance.check_materials
 real_rules = maintenance.check_rules
 
 def materials(repo, config, state, kind):
-    if kind == "fixtures":
+    if kind == "rules":
         changed.write_bytes(version_b)
     return real_materials(repo, config, state, kind)
 
@@ -285,6 +285,32 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                          "status": result["status"], "target_repository": identity})
         return directory
 
+
+    def seed_legacy_code_issue(self, *, directory):
+        """seed_legacy_code_issue() 用旧版真实身份说明建立可回应的问题报告，不调用模型。"""
+        target = self.root / "plain directory" if directory else self.repo
+        target.mkdir(exist_ok=True)
+        state = target / ".clarity/.local" if directory else self.state
+        state.mkdir(parents=True, exist_ok=True)
+        configuration = json.loads(self.config.read_text())
+        configuration["basis_source"] = "local"
+        maintenance.save(state / "config.json", configuration)
+        identity = review.repository_identity(target, [RULE], local=True, directory=directory)
+        identity["basis_origin"] = (
+            "代码来自本次冻结的目录文本，不要求 Git 或已跟踪文件；没有交付版本历史。正式规则来自此目录首次明确采用并保存的本机原文，候选资料与其分别核对。"
+            if directory else
+            "所有文件键及依据路径均相对于此目标仓库根目录；代码来自固定 Git 目标树和基线树。正式依据是首次手动审核明确采用并保存于配置的本机原文，候选依据来自本次冻结的本机资料；本机资料的 sha256 标识不是 Git 对象。")
+        run = state / "runs/legacy-issues"
+        result = {"status": "issues", "snapshot_id": "legacy-code-snapshot", "current_category": "comment_quality",
+                  "summary": "Existing finding remains pending.",
+                  "findings": [{"category": "comment_quality", "message": "Existing issue."}]}
+        maintenance.save(run / "input.json", {"basis": [RULE], "target_repository": identity})
+        maintenance.save(run / "result.json", result)
+        maintenance.save(state / "latest.json", {"run": str(run), "snapshot_id": result["snapshot_id"],
+                         "status": result["status"], "target_repository": identity})
+        maintenance.save(state / "responses.json", [{"human_text": "Earlier reply must survive."}])
+        return target, state, run, identity
+
     def fake_maintenance(self, statuses, *, behavior=None):
         """fake_maintenance() 只替换子检查边界，让真实聚合器验证子证据及未完成优先级。"""
         observed = []
@@ -337,7 +363,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         directory, report = self.latest()
         self.assertEqual(report["status"], "passed")
-        self.assertEqual([stage["stage"] for stage in report["stages"]], list(maintenance.STAGES))
+        self.assertEqual([stage["stage"] for stage in report["stages"]], ["fixtures-quality", "rules-quality", "rules-regression"])
         frozen = json.loads((directory / "input.json").read_text())
         self.assertEqual(frozen["snapshot_id"], report["snapshot_id"])
         self.assertEqual(frozen["frozen"]["documents"], {RULE: (self.repo / RULE).read_text(), CASE: FIXTURE})
@@ -351,7 +377,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
             self.assertEqual(stage["exit_code"], 0)
         calls = self.calls()
         self.assertEqual([(call["stage"], call["packet"].get("kind")) for call in calls],
-                         [("quality", "rules"), ("quality", "fixtures"),
+                         [("quality", "fixtures"), ("quality", "rules"),
                           ("blind", None), ("blind", None), ("audit", None)])
         for call in calls:
             self.assertNotIn("ORDINARY_SOURCE_MUST_NOT_REACH", call["prompt"])
@@ -383,7 +409,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         """
         wrapper = self.root / "aba-maintain.py"
         wrapper.write_text(ABA_RUNNER)
-        for changed in [self.repo / CASE, self.engine / "workflow.md", self.config]:
+        for changed in [self.repo / RULE, self.engine / "workflow.md", self.config]:
             with self.subTest(changed=changed.relative_to(self.repo)):
                 self.set_mode("normal")
                 original = changed.read_bytes()
@@ -402,11 +428,11 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                     child_result = json.loads((child / "result.json").read_text())
                     self.assertEqual(child_result["status"], "passed", stage)
                     child_inputs[stage] = json.loads((child / "input.json").read_text())
-                self.assertEqual(child_inputs["rules-quality"]["documents"], {RULE: suite["documents"][RULE]})
+                self.assertEqual(child_inputs["fixtures-quality"]["documents"], {CASE: suite["documents"][CASE]})
                 self.assertEqual(child_inputs["rules-regression"]["documents"], suite["documents"])
-                middle = child_inputs["fixtures-quality"]
-                if changed == self.repo / CASE:
-                    self.assertNotEqual(middle["documents"][CASE], suite["documents"][CASE])
+                middle = child_inputs["rules-quality"]
+                if changed == self.repo / RULE:
+                    self.assertNotEqual(middle["documents"][RULE], suite["documents"][RULE])
                 elif changed == self.engine / "workflow.md":
                     self.assertNotEqual(middle["engine_sha256"]["workflow.md"], suite["engine_files"]["workflow.md"])
                 else:
@@ -427,7 +453,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         _, report = self.latest()
         self.assertEqual([stage["status"] for stage in report["stages"]],
-                         ["passed", "incomplete", "incomplete"])
+                         ["incomplete", "passed", "incomplete"])
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(report["snapshot_id"], "unresolved")
         self.set_mode("normal")
@@ -437,7 +463,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         _, report = self.latest()
         self.assertEqual([stage["status"] for stage in report["stages"]],
-                         ["incomplete", "passed", "incomplete"])
+                         ["passed", "incomplete", "incomplete"])
         self.assertEqual([(call["stage"], call["packet"].get("kind")) for call in self.calls()],
                          [("quality", "fixtures")])
 
@@ -449,8 +475,8 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                 self.assertEqual(code, expected)
                 _, report = self.latest()
                 self.assertEqual([stage["status"] for stage in report["stages"]], statuses)
-                self.assertEqual([stage for stage, state in calls], list(maintenance.STAGES))
-                self.assertEqual(report["current_stage"], "rules-quality")
+                self.assertEqual([stage for stage, state in calls], ["fixtures-quality", "rules-quality", "rules-regression"])
+                self.assertEqual(report["current_stage"], "fixtures-quality")
 
     def test_real_model_failure_retains_incomplete_and_unrun_fragment_states(self):
         self.set_mode("model_failure")
@@ -484,7 +510,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                 self.assertEqual([stage["status"] for stage in report["stages"]], expected)
                 self.assertIs(report["interrupted"], True)
                 self.assertEqual(len(json.loads(trace.read_text())), interrupt_at)
-                kind = "rules" if interrupt_at == 1 else "fixtures"
+                kind = "fixtures" if interrupt_at == 1 else "rules"
                 child = next((directory / "checks/material-checks" / kind).glob("run-*/result.json"))
                 self.assertIs(json.loads(child.read_text())["interrupted"], True)
                 self.assertEqual(len(self.calls()), interrupt_at - 1)
@@ -497,8 +523,8 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                                             behavior=failure)
         self.assertEqual(code, 2)
         _, report = self.latest()
-        self.assertEqual([stage["status"] for stage in report["stages"]], ["failed", "incomplete", "passed"])
-        self.assertIn("Synthetic child", report["stages"][1]["error"])
+        self.assertEqual([stage["status"] for stage in report["stages"]], ["incomplete", "passed", "passed"])
+        self.assertIn("Synthetic child", report["stages"][0]["error"])
         self.assertEqual(len(calls), 3)
 
     def test_zero_without_a_child_result_is_incomplete(self):
@@ -506,8 +532,8 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                                        behavior=lambda stage, state: 0 if stage == "rules-quality" else None)
         self.assertEqual(code, 2)
         _, report = self.latest()
-        self.assertEqual([stage["status"] for stage in report["stages"]], ["incomplete", "passed", "passed"])
-        self.assertNotIn("run", report["stages"][0])
+        self.assertEqual([stage["status"] for stage in report["stages"]], ["passed", "incomplete", "passed"])
+        self.assertNotIn("run", report["stages"][1])
 
     def test_interruption_preserves_not_run_stages(self):
         def interrupt(stage, state):
@@ -532,8 +558,8 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         code, calls = self.fake_maintenance(dict.fromkeys(maintenance.STAGES, "passed"), behavior=contaminate)
         self.assertEqual(code, 2)
         directory, report = self.latest()
-        self.assertEqual(report["stages"][0]["status"], "incomplete")
-        self.assertIn("不属于本次维护", report["stages"][0]["error"])
+        self.assertEqual(report["stages"][1]["status"], "incomplete")
+        self.assertIn("不属于本次维护", report["stages"][1]["error"])
         self.assertTrue(all(state == directory / "checks" for stage, state in calls))
 
     def test_stale_global_latest_is_not_a_substitute_for_a_missing_child_pointer(self):
@@ -563,7 +589,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                 code, calls = self.fake_maintenance(dict.fromkeys(maintenance.STAGES, "passed"), behavior=inconsistent)
                 self.assertEqual(code, 2)
                 _, report = self.latest()
-                self.assertEqual(report["stages"][0]["status"], "incomplete")
+                self.assertEqual(report["stages"][1]["status"], "incomplete")
                 self.assertEqual(len(calls), 3)
 
     def test_make_routes_all_five_kinds_of_work_to_the_existing_cli(self):
@@ -601,6 +627,25 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                 self.assertEqual(json.loads((self.state / pointer).read_text())["status"], "passed")
                 self.assertEqual([(call["stage"], call["packet"].get("kind")) for call in self.calls()], expected)
         self.assertEqual((self.state / "latest.json").read_bytes(), latest)
+        self.assert_protected(protected)
+
+
+    def test_regression_parse_failure_does_not_predetermine_case_writing_quality(self):
+        self.write(CASE, "# Readable material\n\nThis input has no labeled regression fragments.\n")
+        protected = self.protected_bytes()
+        result = self.make("review-fixtures-quality")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        quality = (self.state / "latest-quality-fixtures.json").read_bytes()
+        self.assertEqual(json.loads(quality)["status"], "passed")
+        self.assertEqual([(call["stage"], call["packet"].get("kind")) for call in self.calls()],
+                         [("quality", "fixtures")])
+        self.set_mode("normal")
+        result = self.make("review-rules")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        pointer = json.loads((self.state / "latest-rules-check.json").read_text())
+        self.assertEqual(pointer["status"], "incomplete")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual((self.state / "latest-quality-fixtures.json").read_bytes(), quality)
         self.assert_protected(protected)
 
     def literal_response(self):
@@ -642,10 +687,10 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         result = self.make("review-engine-respond", text)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(marker.exists())
-        result = self.command("maintain-respond", "--stage", "fixtures-quality", "--text", "fixture-stage response")
+        result = self.command("maintain-respond", "--stage", "rules-quality", "--text", "rules-stage response")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         responses = json.loads((directory / "responses.json").read_text())
-        self.assertEqual([response["stage"] for response in responses], ["rules-quality", "fixtures-quality"])
+        self.assertEqual([response["stage"] for response in responses], ["fixtures-quality", "rules-quality"])
         self.assertEqual(responses[0]["human_text"], text)
         for response, stage in zip(responses, report["stages"]):
             self.assertEqual(response["target_repository"], maintenance.target_identity(self.repo))
@@ -672,7 +717,7 @@ class IsolatedMaintenanceTests(unittest.TestCase):
         code_latest = (self.state / "latest.json").read_bytes()
         original_responses = response_path.read_bytes()
         scenarios = [("empty", {}, ["--text", " \n "]),
-                     ("passed-stage", {}, ["--stage", "fixtures-quality", "--text", "no issue here"]),
+                     ("passed-stage", {}, ["--stage", "rules-quality", "--text", "no issue here"]),
                      ("other-target", {"target_repository": {"worktree_root": "/another/worktree"}}, ["--text", "wrong target"]),
                      ("wrong-snapshot", {"snapshot_id": "another-snapshot"}, ["--text", "wrong snapshot"]),
                      ("outside-suite", {"run": str(self.root / "foreign-suite")}, ["--text", "wrong suite"])]
@@ -686,6 +731,59 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                 self.assertEqual((self.state / "latest.json").read_bytes(), code_latest)
                 self.assertEqual(response_path.read_bytes(), original_responses)
                 self.assertEqual(json.loads((directory / "result.json").read_text()), report)
+
+
+    def test_old_local_and_directory_identity_descriptions_allow_verbatim_responses(self):
+        for directory in (False, True):
+            with self.subTest(directory=directory):
+                target, state, run, identity = self.seed_legacy_code_issue(directory=directory)
+                protected = {path: path.read_bytes() for path in
+                             (state / "config.json", state / "latest.json", run / "input.json", run / "result.json")}
+                earlier = json.loads((state / "responses.json").read_text())
+                text = "I disagree with the old finding. Preserve $5 and this newline.\nPlease recheck the same rules."
+                result = self.command("respond", "--repo", str(target), "--text", text)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                replies = json.loads((state / "responses.json").read_text())
+                self.assertEqual(replies[:-1], earlier)
+                self.assertEqual(replies[-1]["human_text"], text)
+                self.assertEqual(replies[-1]["target_repository"], identity)
+                self.assertEqual(replies[-1]["snapshot_id"], "legacy-code-snapshot")
+                self.assertEqual(replies[-1]["findings"], json.loads(protected[run / "result.json"])["findings"])
+                self.assertEqual({path: path.read_bytes() for path in protected}, protected)
+                self.assertEqual(self.calls(), [])
+
+    def test_legacy_response_compatibility_keeps_other_identity_snapshot_and_status_checks(self):
+        for directory in (False, True):
+            target, state, run, identity = self.seed_legacy_code_issue(directory=directory)
+            source_path, result_path, latest_path = run / "input.json", run / "result.json", state / "latest.json"
+            source = json.loads(source_path.read_text())
+            result = json.loads(result_path.read_text())
+            pointer = json.loads(latest_path.read_text())
+            identity_changes = {"worktree_root": "/another/worktree", "git_common_dir": "/another/git-dir",
+                                "selected_basis_paths": ["another-rule.md"], "relative_path_base": "another-base",
+                                "source_kind": "git" if directory else "directory", "unrecognized_identity_key": "foreign"}
+            scenarios = []
+            for key, value in identity_changes.items():
+                for side in ("source", "latest", "both"):
+                    changed = {**identity, key: value}
+                    scenarios.append((key + ":" + side,
+                                      {"target_repository": changed} if side in {"source", "both"} else {}, {},
+                                      {"target_repository": changed} if side in {"latest", "both"} else {}))
+            scenarios += [("snapshot", {}, {}, {"snapshot_id": "another-snapshot"}),
+                          ("status-disagreement", {}, {}, {"status": "clear"}),
+                          ("incomplete-remains-unsupported", {}, {"status": "incomplete"}, {"status": "incomplete"})]
+            original_responses = (state / "responses.json").read_bytes()
+            for name, source_change, result_change, pointer_change in scenarios:
+                with self.subTest(directory=directory, scenario=name):
+                    maintenance.save(source_path, {**source, **source_change})
+                    maintenance.save(result_path, {**result, **result_change})
+                    maintenance.save(latest_path, {**pointer, **pointer_change})
+                    unchanged = {path: path.read_bytes() for path in (source_path, result_path, latest_path)}
+                    response = self.command("respond", "--repo", str(target), "--text", "Do not bypass identity checks.")
+                    self.assertEqual(response.returncode, 2, response.stdout + response.stderr)
+                    self.assertEqual((state / "responses.json").read_bytes(), original_responses)
+                    self.assertEqual({path: path.read_bytes() for path in unchanged}, unchanged)
+            self.assertEqual(self.calls(), [])
 
     def test_invalid_code_responses_preserve_latest_instead_of_creating_an_incomplete_review(self):
         directory = self.seed_code_issue()

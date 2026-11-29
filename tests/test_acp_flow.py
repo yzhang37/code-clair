@@ -212,7 +212,7 @@ class AcpHostFlowTests(unittest.TestCase):
         self.run_command(['make', 'review'])
         report, directory = self.result()
         self.assertEqual(report['status'], 'clear')
-        self.assertEqual(json.loads((directory / 'fixtures.json').read_text())['status'], 'no_coverage')
+        self.assertFalse((directory / 'fixtures.json').exists())
         config = json.loads(self.config_path.read_text())
         self.assertEqual(config['agent'], 'pi')
         self.assertEqual(config['agent_command'], self.command)
@@ -223,8 +223,9 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertFalse((self.host / '.git/hooks/pre-commit').exists())
         self.assertFalse((self.host / '.git/hooks/commit-msg').exists())
         prompts = [call for call in self.calls() if call['method'] == 'session/prompt']
-        self.assertEqual(len(prompts), 5)
-        self.assertEqual(sum(call['health'] for call in prompts), 1)
+        self.assertEqual(len(prompts), 4)
+        self.assertFalse(any(call['health'] for call in prompts))
+        self.assertEqual(sum(call['health'] for call in prompts), 0)
         self.assertTrue(all(call['covered_paths'] == ['identity.py'] for call in prompts if not call['health']))
         saved = self.config_path.read_bytes()
         self.run_command(['make', 'review-install'])
@@ -232,7 +233,7 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertTrue(os.access(self.state / 'engine/runner/pi_entry.py', os.X_OK))
         self.assertEqual(self.config_path.read_bytes(), saved)
         self.assertEqual((self.host / '.git/index').read_bytes(), self.index)
-        self.assertEqual(len([call for call in self.calls() if call['method'] == 'session/prompt']), 5)
+        self.assertEqual(len([call for call in self.calls() if call['method'] == 'session/prompt']), 4)
 
     def test_code_context_acquires_frozen_bytes_and_accepts_bounded_read_activity(self):
         """test_code_context_acquires_frozen_bytes_and_accepts_bounded_read_activity() 核对完整范围来自只读投影，读取过程不会污染最终 JSON。"""
@@ -252,11 +253,7 @@ class AcpHostFlowTests(unittest.TestCase):
                                                     'line_count': 1, 'text': 'def identity(value):\n'})
             self.assertEqual(set(call['context_manifest']['current_files']), {'identity.py'})
             self.assertFalse(Path(call['context_root']).is_relative_to(self.host))
-        health = next(call for call in prompts if call['health'])
-        self.assertIsNone(health['context'])
-        self.assertIsNone(health['bounded_read'])
-        self.assertNotIn('code_context', health['packet'])
-        self.assertEqual(health['mcp_servers'], [])
+        self.assertFalse(any(call['health'] for call in prompts))
         _, directory = self.result()
         event_paths = {path.parent.parent.name: path for path in directory.glob('*/attempt-*/events.jsonl')
                        if path.parent.parent.name != 'health'}
@@ -310,7 +307,7 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertEqual(self.result()[0]['status'], 'clear')
         calls = self.calls()
         sessions = [call for call in calls if call['method'] == 'session/new']
-        self.assertEqual(len(sessions), 5)
+        self.assertEqual(len(sessions), 4)
         self.assertTrue(all(call['cwd_files'] == [] and call['mcp_servers'] == [] for call in sessions))
         code = [call for call in calls if call['method'] == 'session/prompt' and not call['health']]
         self.assertEqual(len(code), 4)
@@ -402,7 +399,8 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertEqual(self.result()[0]['status'], 'clear')
         self.assertEqual(self.config_path.read_bytes(), saved)
         prompts = [call for call in self.calls() if call['method'] == 'session/prompt']
-        self.assertEqual(len(prompts), 5)
+        self.assertEqual(len(prompts), 4)
+        self.assertFalse(any(call['health'] for call in prompts))
         self.assertTrue(all(call['codex_path'] == str(legacy) for call in prompts))
         for call in prompts:
             if call['health']:

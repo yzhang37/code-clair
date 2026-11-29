@@ -70,7 +70,7 @@ class GitReviewFileTests(unittest.TestCase):
         """assert_code_stages() 分别核对四个代码阶段的实际交付，未审路径不能靠声称覆盖通过。"""
         calls = self.prompt_calls(report["snapshot_id"])
         self.assertEqual({call["stage"] for call in calls},
-                         {"health", "reviewer-1", "reviewer-2", "cross", "summarize"})
+                         {"reviewer-1", "reviewer-2", "cross", "summarize"})
         for call in calls:
             if call["stage"] == "health":
                 continue
@@ -245,6 +245,29 @@ class GitReviewFileTests(unittest.TestCase):
                                   str(failure.exception))
                     model.assert_not_called()
         self.assertFalse(self.calls())
+
+
+    def test_tracked_unreadable_case_is_an_unreviewed_file_without_blocking_code_stages(self):
+        case = '.clarity/current/cases/binary-case.md'
+        (self.host / case).write_bytes(BITMAP_BYTES)
+        self.git(self.host, 'add', '-f', case)
+        self.git(self.host, 'commit', '-q', '-m', 'Unreadable tracked case remains in the target snapshot')
+        self.run_command(['make', 'review'], check=False)
+        config_path = self.state / 'config.json'
+        config = json.loads(config_path.read_text())
+        config['basis_selections'] = ['.clarity/current/rules.md', '.clarity/current/cases']
+        config['basis_snapshot'][case] = {'text': 7, 'mode': 'invalid-case-mode', 'oid': 'invalid-case-oid'}
+        config['basis'].append(case)
+        config_path.write_text(json.dumps(config))
+        original = config_path.read_bytes()
+        completed, report, _ = self.review()
+        self.assertEqual(report['status'], 'incomplete')
+        self.assertEqual(report['code_review_status'], 'issues', completed.stdout + completed.stderr)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn(case, report['unreviewed_files']['current'])
+        self.assertEqual(config_path.read_bytes(), original)
+        self.assert_code_stages(report, {'legacy.py': 'def first(values):\n    return values[0]\n'}, {})
+        self.assertTrue(report['findings'])
 
     def test_actual_git_object_read_failure_still_stops_before_model_creation(self):
         """test_actual_git_object_read_failure_still_stops_before_model_creation() 不能把取不到字节的故障伪装成可跳过的内容类型。"""

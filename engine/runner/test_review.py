@@ -99,6 +99,9 @@ if "code_context" in packet:
                      for path, text in context["current"].items()}
 calls = fixture_path.parent / "calls"
 calls.mkdir(exist_ok=True)
+if stage == "reviewer-1" and fixture.get("mutation"):
+    mutation = fixture["mutation"]
+    Path(mutation["path"]).write_text(mutation["content"])
 (calls / (uuid.uuid4().hex + ".json")).write_text(json.dumps({
     "stage": stage, "mode": mode, "packet": packet, "previous_reviews": previous, "prompt": prompt,
     "context": context, "context_manifest": context_manifest, "current_files": current_files,
@@ -106,83 +109,44 @@ calls.mkdir(exist_ok=True)
     "own_stage_history": own_stage_history, "retry_behavior": retry_behavior,
     "native_turn": native_turn, "native_feedback": native_feedback,
 }, ensure_ascii=False))
+if stage not in {"cross", "summarize"} and not stage.startswith("reviewer-"):
+    sys.exit(97)
 if retry_behavior == "adapter_failure":
     sys.exit(9)
 if mode == "feedback_failure_" + stage and native_turn == 2:
     sys.exit(9)
 
-if stage.startswith("fixture-"):
-    if mode == "partial_fixture_failure" and stage == "fixture-0002":
-        sys.exit(9)
+covered = list(context_manifest["current_files"] if context_manifest is not None else current_files)
+findings = []
+if previous:
+    source = previous[-1:] if stage == "summarize" else previous
+    findings = [dict(item) for report in source for item in report["findings"]]
+else:
     rule_path = next(iter(packet["adopted_rules"]))
     rule_quote = packet["adopted_rules"][rule_path].splitlines()[0].split(": ", 1)[1]
-    lines = dict(line.split(": ", 1) for line in packet["fixture"].splitlines())
-    checks = []
-    for identifier, expectation in packet["expectations"].items():
-        line = next(number for number in range(expectation["start_line"], expectation["end_line"] + 1)
-                    if lines[str(number)].strip())
-        checks.append({"id": identifier, "matches": True, "case_line": line,
-                       "case_quote": lines[str(line)], "rule_path": rule_path, "rule_line": 1,
-                       "rule_quote": rule_quote, "reason": "Deterministic semantic-check transport fixture."})
-    mismatch = (mode == "fixture_mismatch"
-                or (mode == "partial_fixture_failure" and stage == "fixture-0001")
-                or (mode == "candidate_fixture_mismatch" and packet["view"] == "candidate-rules")
-                or (mode == "candidate_case_mismatch" and packet["view"] == "candidate-case"))
-    if mismatch or mode == "fixture_false_clear":
-        checks[0]["matches"] = False
-    result = {"snapshot_id": packet["snapshot_id"], "case_path": packet["case_path"],
-              "status": "mismatched" if mismatch else "matched", "checks": checks,
-              "summary": "Offline fixture; not a semantic quality claim.", "incomplete_reason": ""}
-    if mode == "fixture_missing_expectation":
-        result["checks"] = checks[:-1]
-    elif mode == "fixture_wrong_case":
-        result["case_path"] = ".clarity/current/cases/another.md"
-    elif mode == "fixture_bad_rule":
-        result["checks"][0]["rule_path"] = "not-selected.md"
-    elif mode == "fixture_bad_case_quote":
-        result["checks"][0]["case_quote"] = "not present in this fixture"
-    output_path.write_text(json.dumps(result, ensure_ascii=False))
-    for event in [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"},
-                  {"type": "item.completed", "item": {"id": "answer", "type": "agent_message", "text": "fixture"}},
-                  {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}]:
-        print(json.dumps(event))
-    sys.exit(0)
-
-health = stage == "health"
-health_groups = ("adopted_rules", "fixtures", "candidate_rule_changes", "candidate_fixture_changes")
-covered = (sorted({path for group in health_groups for path in packet[group]} | set(packet.get("basis_changes", {})))
-           if health else list(context_manifest["current_files"] if context_manifest is not None else current_files))
-findings = []
-if not health:
-    if previous:
-        source = previous[-1:] if stage == "summarize" else previous
-        findings = [dict(item) for report in source for item in report["findings"]]
-    else:
-        rule_path = next(iter(packet["adopted_rules"]))
-        rule_quote = packet["adopted_rules"][rule_path].splitlines()[0].split(": ", 1)[1]
-        for path, text in current_files.items():
-            for numbered_line in text.splitlines():
-                number, line = numbered_line.split(": ", 1)
-                if line != "    return values[0]":
-                    continue
-                unchanged = path in packet["unchanged_paths"]
-                findings.append({
-                    "id": "empty-input:" + path,
-                    "category": "boundary" if path == "second.py" else "correctness",
-                    "title": "Empty-input fixture", "path": path, "line": int(number),
-                    "question": "What protects the empty-input case?",
-                    "reason": "The deterministic fixture identifies this exact source line.",
-                    "code_quote": line, "rule_path": rule_path, "rule_line": 1,
-                    "rule_quote": rule_quote,
-                    "origin": "pre_existing" if unchanged else "introduced",
-                    "baseline_line": int(number) if unchanged else 0,
-                    "origin_reason": "The unchanged-path evidence determines this fixture origin.",
-                    "counterevidence": "The fixture preserves the question; it does not assess model quality.",
-                })
+    for path, text in current_files.items():
+        for numbered_line in text.splitlines():
+            number, line = numbered_line.split(": ", 1)
+            if line != "    return values[0]":
+                continue
+            unchanged = path in packet["unchanged_paths"]
+            findings.append({
+                "id": "empty-input:" + path,
+                "category": "boundary" if path == "second.py" else "correctness",
+                "title": "Empty-input fixture", "path": path, "line": int(number),
+                "question": "What protects the empty-input case?",
+                "reason": "The deterministic fixture identifies this exact source line.",
+                "code_quote": line, "rule_path": rule_path, "rule_line": 1,
+                "rule_quote": rule_quote,
+                "origin": "pre_existing" if unchanged else "introduced",
+                "baseline_line": int(number) if unchanged else 0,
+                "origin_reason": "The unchanged-path evidence determines this fixture origin.",
+                "counterevidence": "The fixture preserves the question; it does not assess model quality.",
+            })
 
 result = {
     "snapshot_id": packet["snapshot_id"],
-    "status": "usable" if health else ("issues" if findings else "clear"),
+    "status": "issues" if findings else "clear",
     "covered_paths": covered, "findings": findings, "resolved": [],
     "unresolved_ids": [item["id"] for item in findings],
     "current_category": "correctness" if findings else "",
@@ -220,43 +184,6 @@ if mode == "feedback_abstain_delivery_" + stage and native_turn == 1:
     result.update(status="incomplete", incomplete_reason="The original source delivery is incomplete.")
 if mode == "feedback_bad_status_" + stage and native_turn == 1:
     result["status"] = "not-a-status"
-if health and mode == "health_clear":
-    result["status"] = "clear"
-if health and mode == "health_missing_fixture":
-    result["covered_paths"] = list(packet["adopted_rules"])
-if health and mode == "health_missing_candidate":
-    result["covered_paths"] = list(packet["adopted_rules"]) + list(packet["fixtures"])
-if health and mode == "health_missing_change":
-    omitted = {path for path, change in packet["basis_changes"].items()
-               if change["before"] and change["before"]["empty"] and change["current"] is None}
-    result["covered_paths"] = [path for path in covered if path not in omitted]
-if health and (mode.startswith("health_quality_") or mode == "health_product_principle"):
-    group = mode.removeprefix("health_quality_")
-    if group not in health_groups:
-        group = "adopted_rules"
-    source = packet[group]
-    path = fixture.get("quality_path", next(iter(source)))
-    number, quote = next(line for line in reversed(source[path].splitlines()) if line.split(": ", 1)[1].strip()).split(": ", 1)
-    rule_path, rule_text = next(iter(packet["principles"].items()))
-    rule_line, rule_quote = rule_text.splitlines()[0].split(": ", 1)
-    result.update(status="unhealthy", current_category="writing_quality")
-    result["findings"] = [{
-        "id": "quality:" + group, "category": "writing_quality", "title": "Writing-quality transport fixture",
-        "path": path, "line": int(number), "code_quote": quote,
-        "rule_path": rule_path, "rule_line": int(rule_line), "rule_quote": rule_quote,
-        "question": "Does this document satisfy the supplied writing principle?",
-        "reason": "The deterministic fixture checks quality evidence transport, not semantic quality.",
-        "origin": "uncertain", "baseline_line": 0, "origin_reason": "Quality input group: " + group,
-        "counterevidence": "The original document and supplied principle remain available for reconsideration.",
-    }]
-    result["unresolved_ids"] = [result["findings"][0]["id"]]
-    if mode == "health_quality_product_rule":
-        product_path, product_text = next(iter(packet["adopted_rules"].items()))
-        result["findings"][0].update(rule_path=product_path, rule_line=1,
-                                     rule_quote=product_text.splitlines()[0].split(": ", 1)[1])
-    if mode == "health_product_principle":
-        result["findings"][0]["category"] = "rule_conflict"
-        result["current_category"] = "rule_conflict"
 if stage == "reviewer-1":
     if mode == "missing_coverage":
         result["covered_paths"] = covered[:-1]
@@ -300,7 +227,7 @@ output_path.write_text("{invalid JSON" if ((stage == "reviewer-1" and mode == "i
                        or (mode == "feedback_format_" + stage and native_turn == 1))
                        else json.dumps(result, ensure_ascii=False))
 events = [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"}]
-if stage == "health" and mode == "tool_event":
+if stage == "reviewer-1" and mode == "tool_event":
     events.append({"type": "item.completed", "item": {"id": "forbidden", "type": "command_execution"}})
 events.extend([
     {"type": "item.completed", "item": {"id": "answer", "type": "agent_message", "text": "fixture"}},
@@ -403,9 +330,11 @@ class IsolatedReviewTests(unittest.TestCase):
         config["model"] = "offline-fixture-" + mode
         config_path.write_text(json.dumps(config))
 
-    def review(self, *, environment=None):
-        return self.execute([sys.executable, str(self.installed_runner), "review", "--repo", str(self.repo)],
-                            environment=environment, check=False)
+    def review(self, *, environment=None, target=None):
+        arguments = [sys.executable, str(self.installed_runner), "review", "--repo", str(self.repo)]
+        if target is not None:
+            arguments += ["--target", target]
+        return self.execute(arguments, environment=environment, check=False)
 
     def latest_result(self):
         latest = json.loads((self.state / "latest.json").read_text())
@@ -414,6 +343,20 @@ class IsolatedReviewTests(unittest.TestCase):
     def calls(self, mode=None):
         records = [json.loads(path.read_text()) for path in (self.root / "calls").glob("*.json")]
         return [record for record in records if mode is None or record["mode"] == mode]
+
+
+    def latest_run(self):
+        return Path(json.loads((self.state / "latest.json").read_text())["run"])
+
+    def assert_code_only_calls(self):
+        """assert_code_only_calls() 核对完整调用账本，不以过滤维护阶段后的子集证明任务分离。"""
+        calls = self.calls()
+        self.assertTrue(calls)
+        self.assertEqual({call["stage"] for call in calls}, {"reviewer-1", "reviewer-2", "cross", "summarize"})
+        for call in calls:
+            for name in ("basis_health", "fixture_validation", "fixtures", "candidate_fixture_changes", "principles"):
+                self.assertNotIn(name, call["packet"])
+        return calls
 
     def test_complete_tracked_index_reports_an_unchanged_existing_problem(self):
         self.install()
@@ -429,14 +372,8 @@ class IsolatedReviewTests(unittest.TestCase):
         code_stages = {"reviewer-1", "reviewer-2", "cross", "summarize"}
         code_calls = [call for call in calls if call["stage"] in code_stages]
         self.assertEqual({call["stage"] for call in code_calls}, code_stages)
-        for call in code_calls:
-            self.assertEqual(call["packet"]["fixture_validation"],
-                             {"snapshot_id": call["packet"]["snapshot_id"], "status": "no_coverage"})
-            self.assertIn("no_coverage表示没有样例", call["prompt"])
-        run = Path(json.loads((self.state / "latest.json").read_text())["run"])
-        fixtures = json.loads((run / "fixtures.json").read_text())
-        self.assertEqual(fixtures, {"snapshot_id": code_calls[0]["packet"]["snapshot_id"],
-                                    "status": "no_coverage", "cases": [], "findings": []})
+        self.assert_code_only_calls()
+        self.assertFalse((self.latest_run() / "fixtures.json").exists())
         initial = [call for call in calls if call["stage"].startswith("reviewer-")]
         self.assertEqual(len(initial), 2)
         for call in initial:
@@ -541,9 +478,7 @@ class IsolatedReviewTests(unittest.TestCase):
                     self.assertEqual(manifest[path]["lines"], len(text.splitlines()))
                     self.assertEqual(manifest[path]["oid"], self.git("hash-object", "--stdin", input_text=text).stdout.strip())
                     self.assertEqual(manifest[path]["mode"], "100644")
-        health = next(call for call in calls if call["stage"] == "health")
-        self.assertNotIn("code_context", health["packet"])
-        self.assertIsNone(health["context"])
+        self.assert_code_only_calls()
 
     def test_partial_source_delivery_cannot_pass_and_retains_valid_findings_at_each_code_stage(self):
         """test_partial_source_delivery_cannot_pass_and_retains_valid_findings_at_each_code_stage() 区分自报路径覆盖和原文交付，缺口不能抹去已核验发现。"""
@@ -1042,17 +977,7 @@ class IsolatedReviewTests(unittest.TestCase):
         self.install()
         self.assertEqual(self.review().returncode, 1)
         calls = self.calls()
-        health = next(call for call in calls if call["stage"] == "health")["packet"]
-        basis = set(json.loads((self.state / "config.json").read_text())["basis"])
-        for call in calls:
-            if call["stage"] == "health":
-                continue
-            packet = call["packet"]
-            self.assertIn("basis_health", packet, call["stage"])
-            self.assertEqual(packet["basis_health"]["status"], "usable", call["stage"])
-            self.assertEqual(packet["basis_health"]["snapshot_id"], packet["snapshot_id"], call["stage"])
-            self.assertEqual(packet["basis_health"]["snapshot_id"], health["snapshot_id"], call["stage"])
-            self.assertEqual(set(packet["basis_health"]["covered_paths"]), basis, call["stage"])
+        self.assert_code_only_calls()
         initial = [call for call in calls if call["stage"].startswith("reviewer-")]
         self.assertEqual(len(initial), 2)
         self.assertTrue(all(call["previous_reviews"] == [] for call in initial))
@@ -1070,18 +995,28 @@ class IsolatedReviewTests(unittest.TestCase):
 
     def test_incomplete_protocols_and_unresolved_findings_never_pass(self):
         self.install()
-        modes = ("health_clear", "invalid_json", "invalid_reference", "invalid_quote", "missing_coverage",
-                 "wrong_type", "model_failure", "tool_event", "cross_drop", "unresolved")
+        modes = ("invalid_json", "invalid_reference", "invalid_quote", "missing_coverage",
+                 "wrong_type", "model_failure", "cross_drop", "unresolved")
         for mode in modes:
             with self.subTest(mode=mode):
                 self.set_mode(mode)
                 result = self.review()
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.latest_result()["status"], "incomplete")
-                if mode == "health_clear":
-                    self.assertEqual({call["stage"] for call in self.calls(mode)}, {"health"})
                 if mode in {"cross_drop", "unresolved"}:
                     self.assertNotIn("summarize", {call["stage"] for call in self.calls(mode)})
+
+
+    def test_tool_activity_in_a_closed_custom_review_remains_incomplete(self):
+        self.environment['CLARITY_AGENT'] = 'custom'
+        self.install()
+        self.set_mode('tool_event')
+        result = self.review()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.latest_result()['status'], 'incomplete')
+        calls = self.calls('tool_event')
+        self.assertEqual({call['stage'] for call in calls}, {'reviewer-1', 'reviewer-2'})
+        self.assertTrue(all('code_context' not in call['packet'] for call in calls))
 
     def test_partial_independent_failure_keeps_only_validated_findings(self):
         """test_partial_independent_failure_keeps_only_validated_findings() 保留成功首审，不采纳失败或引用无效的输出。"""
@@ -1129,18 +1064,40 @@ class IsolatedReviewTests(unittest.TestCase):
                 self.assertEqual([finding["id"] for finding in report["findings"]],
                                  ["reviewer-2:empty-input:legacy.py"])
 
-    def test_partial_fixture_failure_keeps_completed_mismatch(self):
-        """test_partial_fixture_failure_keeps_completed_mismatch() 逐案例核对中断仍保留此前已验证的不匹配。"""
-        self.adopt_current_fixtures(2)
-        self.set_mode("partial_fixture_failure")
-        self.assertEqual(self.review().returncode, 2)
-        report = self.latest_result()
-        self.assertEqual(report["status"], "incomplete")
-        self.assertEqual(len(report["findings"]), 1)
-        self.assertEqual(report["findings"][0]["category"], "fixture_rule_mismatch")
-        self.assertEqual(report["findings"][0]["path"], ".clarity/current/cases/0001.md")
-        self.assertIn("fixtures 兼容性核对", report["incomplete_reason"])
-        self.assertFalse(any(call["stage"].startswith("reviewer-") for call in self.calls("partial_fixture_failure")))
+    def test_daily_review_ignores_unparseable_cases_and_failed_material_checks(self):
+        path = ".clarity/current/cases/0001.md"
+        self.write(".clarity/current/rules.md", "Guard empty input before indexing values.\n")
+        self.write(path, "# Readable but not a regression fcase\n\nNo labeled fragments or fixed answers.\n")
+        self.git("add", ".clarity/current")
+        self.git("commit", "-q", "-m", "unparseable regression material")
+        self.install(basis=None)
+        old = self.state / "runs/historical-material-failure"
+        old.mkdir(parents=True)
+        (old / "health").mkdir()
+        records = {
+            old / "health/validated.json": {"status": "unhealthy", "findings": [{"id": "old-quality-finding"}]},
+            old / "result.json": {"status": "unhealthy", "findings": [{"id": "old-quality-finding"}]},
+            old / "responses.json": [{"stage": "fixtures-quality", "human_text": "Preserve the earlier disagreement."}],
+        }
+        for name in ("latest-maintenance.json", "latest-quality-fixtures.json", "latest-quality-rules.json",
+                     "latest-rules-check.json"):
+            records[self.state / name] = {"status": "failed", "run": str(old), "snapshot_id": "old-material-version"}
+        for file, record in records.items():
+            file.write_text(json.dumps(record))
+        original = {file: file.read_bytes() for file in records}
+        (self.state / "latest.json").write_text(json.dumps({"status": "unhealthy", "run": str(old),
+                                                          "snapshot_id": "old-material-version"}))
+        for target in ("HEAD", "index"):
+            with self.subTest(target=target):
+                result = self.review(target=target)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                report = self.latest_result()
+                self.assertEqual(report["status"], "issues")
+                self.assertTrue(report["findings"])
+                self.assertEqual({item["path"] for item in report["findings"]}, {"legacy.py"})
+                self.assertEqual({file: file.read_bytes() for file in original}, original)
+                calls = self.assert_code_only_calls()
+                self.assertTrue(all(path in call["current_files"] for call in calls))
 
     def test_commit_message_bypass_keeps_findings_after_cross_failure(self):
         """test_commit_message_bypass_keeps_findings_after_cross_failure() 跳过说明保留本次已知发现及真实未完成状态。"""
@@ -1245,12 +1202,7 @@ class IsolatedReviewTests(unittest.TestCase):
         self.assertTrue(calls)
         for call in calls:
             self.assertEqual(call["packet"]["adopted_rules"], {existing: "1: " + original_rule.rstrip()})
-        health = next(call for call in calls if call["stage"] == "health")["packet"]
-        self.assertEqual(health["candidate_rule_changes"], {
-            existing: "1: " + changed_rule.rstrip(), added: "1: " + added_rule.rstrip(),
-        })
-        self.assertEqual(health["fixtures"], {})
-        self.assertEqual(health["candidate_fixture_changes"], {})
+        self.assert_code_only_calls()
         initial = [call for call in calls if call["stage"].startswith("reviewer-")]
         self.assertEqual(len(initial), 2)
         self.assertTrue(all(added in call["current_files"] for call in initial))
@@ -1264,118 +1216,57 @@ class IsolatedReviewTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "fixed cases and current rules")
         self.install(basis=None)
 
-    def test_fixture_validation_is_separate_from_code_review_rules(self):
-        """test_fixture_validation_is_separate_from_code_review_rules() 保留完整验收与待审范围，隔离代码准则。"""
+    def test_tracked_cases_remain_source_context_without_becoming_review_rules(self):
         self.adopt_current_fixtures()
         config = json.loads((self.state / "config.json").read_text())
         self.assertEqual(config["basis_selections"], [".clarity/current/rules.md", ".clarity/current/cases"])
+        config_bytes = (self.state / "config.json").read_bytes()
         self.assertEqual(self.review().returncode, 1)
-        calls = self.calls()
+        calls = self.assert_code_only_calls()
         case_paths = {".clarity/current/cases/0001.md", ".clarity/current/cases/0002.md"}
-        rule_paths = {".clarity/current/rules.md"}
-        health_call = next(call for call in calls if call["stage"] == "health")
-        health = health_call["packet"]
-        self.assertEqual(set(health["adopted_rules"]), rule_paths)
-        self.assertEqual(set(health["fixtures"]), case_paths)
-        self.assertEqual(health["candidate_rule_changes"], {})
-        self.assertEqual(health["candidate_fixture_changes"], {})
-        installed = self.state / "engine"
-        numbered = lambda text: "\n".join(f"{number}: {line}" for number, line in enumerate(text.splitlines(), 1))
-        self.assertEqual(health["engine_model"], {"engine/README.md": numbered((installed / "README.md").read_text())})
-        self.assertEqual(health["principles"], {"engine/principles.md": numbered((installed / "principles.md").read_text())})
-        self.assertNotIn("current_files", health)
-        self.assertIn("你是规则健康审查员", health_call["prompt"])
-        self.assertNotIn("本次输入已经包含完整已跟踪文本", health_call["prompt"])
-        self.assertNotIn("current_files是完整本次树", health_call["prompt"])
-        fixture_calls = [call for call in calls if call["stage"].startswith("fixture-")]
-        self.assertEqual({call["packet"]["case_path"] for call in fixture_calls},
-                         case_paths)
-        self.assertEqual(len(fixture_calls), 2)
-        for call in fixture_calls:
-            packet = call["packet"]
-            self.assertEqual(set(packet["adopted_rules"]), rule_paths)
-            self.assertNotIn("principles", packet)
-            self.assertNotIn("engine_model", packet)
-            self.assertNotIn("current_files", packet)
-            self.assertEqual({item["kind"] for item in packet["expectations"].values()},
-                             {"positive", "negative", "boundary"})
-        code_calls = [call for call in calls if call["stage"] in {"reviewer-1", "reviewer-2", "cross", "summarize"}]
-        self.assertEqual(len(code_calls), 4)
-        for call in code_calls:
-            packet = call["packet"]
-            self.assertIn("legacy.py", call["current_files"])
+        for call in calls:
             self.assertTrue(case_paths <= set(call["current_files"]))
-            self.assertEqual(set(packet["adopted_rules"]), rule_paths)
-            self.assertNotIn("principles", packet)
-            self.assertEqual(packet["engine_model"], health["engine_model"])
-            self.assertEqual(packet["fixture_validation"], {"snapshot_id": packet["snapshot_id"], "status": "matched"})
-            self.assertIn("只读冻结视图", call["prompt"])
-            self.assertNotIn("current_files", packet)
-            self.assertNotIn("baseline_changed_files", packet)
-        run = Path(json.loads((self.state / "latest.json").read_text())["run"])
-        fixture_report = json.loads((run / "fixtures.json").read_text())
-        self.assertEqual(len(fixture_report["cases"]), 2)
-        self.assertTrue(all(record["result"]["status"] == "matched" and record["result"]["checks"]
-                            for record in fixture_report["cases"]))
+            self.assertIn("legacy.py", call["current_files"])
+            self.assertEqual(call["packet"]["adopted_rules"], {
+                ".clarity/current/rules.md": "1: Guard empty input before indexing values."})
+            self.assertNotIn("principles", call["packet"])
+        self.assertEqual((self.state / "config.json").read_bytes(), config_bytes)
+        self.assertFalse((self.latest_run() / "fixtures.json").exists())
 
-    def test_health_cannot_omit_fixture_coverage(self):
-        """test_health_cannot_omit_fixture_coverage() 拒绝只检查规则而漏掉已交付检验材料的健康结果。"""
+    def test_empty_missing_and_changed_cases_never_become_daily_material_gates(self):
         self.adopt_current_fixtures(1)
-        self.set_mode("health_missing_fixture")
-        self.assertEqual(self.review().returncode, 2)
-        self.assertEqual(self.latest_result()["status"], "incomplete")
-        self.assertIn("尚未覆盖", self.latest_result()["summary"])
-        self.assertEqual({call["stage"] for call in self.calls()}, {"health"})
+        path = ".clarity/current/cases/0001.md"
+        rules = (self.repo / ".clarity/current/rules.md").read_bytes()
+        for content in (" \n", "# New case\n\n## 正例\nNo eligible fragment.\n", None):
+            with self.subTest(content=content):
+                if content is None:
+                    (self.repo / path).unlink()
+                else:
+                    self.write(path, content)
+                self.git("add", "-A", ".clarity/current/cases")
+                result = self.review()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.latest_result()["status"], "issues")
+                self.assertEqual((self.repo / ".clarity/current/rules.md").read_bytes(), rules)
+                self.assert_code_only_calls()
 
-    def test_health_cannot_omit_new_candidate_coverage(self):
-        """test_health_cannot_omit_new_candidate_coverage() 防止健康结论漏掉正式集合之外的新增候选材料。"""
-        self.adopt_current_fixtures(1)
-        self.write(".clarity/current/cases/0002.md", CASE)
-        self.git("add", ".clarity/current/cases/0002.md")
-        self.set_mode("health_missing_candidate")
-        self.assertEqual(self.review().returncode, 2)
-        self.assertEqual(self.latest_result()["status"], "incomplete")
-        self.assertIn("尚未覆盖", self.latest_result()["summary"])
-        self.assertEqual({call["stage"] for call in self.calls()}, {"health"})
 
-    def test_same_principles_support_quality_findings_on_all_formal_and_candidate_materials(self):
-        """test_same_principles_support_quality_findings_on_all_formal_and_candidate_materials() 核对同一原则与四组完整材料的引用边界。"""
-        self.adopt_current_fixtures(1)
-        self.write(".clarity/current/rules.md", "A proposed rule version.\nCandidate rule quality marker.\n")
-        self.write(".clarity/current/cases/0001.md", CASE + "\nCandidate fcase quality marker.\n")
-        self.git("add", ".clarity/current")
-        principles = None
-        for group in ("adopted_rules", "fixtures", "candidate_rule_changes", "candidate_fixture_changes"):
-            with self.subTest(group=group):
-                mode = "health_quality_" + group
-                self.set_mode(mode)
-                self.assertEqual(self.review().returncode, 1)
-                report = self.latest_result()
-                self.assertEqual(report["status"], "unhealthy")
-                self.assertEqual(report["findings"][0]["rule_path"], "engine/principles.md")
-                self.assertIn(group, report["findings"][0]["origin_reason"])
-                calls = self.calls(mode)
-                self.assertEqual({call["stage"] for call in calls}, {"health"})
-                packet = calls[0]["packet"]
-                if principles is not None:
-                    self.assertEqual(packet["principles"], principles)
-                principles = packet["principles"]
-                self.assertEqual(packet["fixtures"][".clarity/current/cases/0001.md"],
-                                 "\n".join(f"{number}: {line}" for number, line in enumerate(CASE.splitlines(), 1)))
-                self.assertIn("Candidate fcase quality marker.", packet["candidate_fixture_changes"][".clarity/current/cases/0001.md"])
-                if group.startswith("candidate_"):
-                    self.assertIn("Candidate", report["findings"][0]["code_quote"])
 
-    def test_health_keeps_writing_principles_and_product_rule_citations_separate(self):
-        """test_health_keeps_writing_principles_and_product_rule_citations_separate() 拒绝用产品规则替代元原则及反向误用。"""
-        self.adopt_current_fixtures(1)
-        for mode in ("health_quality_product_rule", "health_product_principle"):
-            with self.subTest(mode=mode):
-                self.set_mode(mode)
-                self.assertEqual(self.review().returncode, 2)
-                self.assertEqual(self.latest_result()["status"], "incomplete")
-                self.assertIn("准则位置", self.latest_result()["summary"])
-                self.assertEqual({call["stage"] for call in self.calls(mode)}, {"health"})
+    def test_legacy_explicit_case_paths_missing_from_both_trees_do_not_gate_rules(self):
+        self.install()
+        config_path = self.state / "config.json"
+        config = json.loads(config_path.read_text())
+        case = ".clarity/current/cases/removed-before-this-snapshot.md"
+        config["basis_selections"] = []
+        config["basis"].append(case)
+        config["basis_hashes"][case] = "old-case-hash"
+        config_path.write_text(json.dumps(config))
+        original = config_path.read_bytes()
+        result = self.review()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(config_path.read_bytes(), original)
+        self.assert_code_only_calls()
+        self.assert_full_code_snapshot({"rules.md": "1: Guard empty input before indexing values."})
 
     def test_fixtures_without_rules_remain_incomplete(self):
         """test_fixtures_without_rules_remain_incomplete() 在调用模型前拒绝只有案例的显式依据。"""
@@ -1386,7 +1277,7 @@ class IsolatedReviewTests(unittest.TestCase):
         self.install(basis=".clarity/current/cases")
         self.assertEqual(self.review().returncode, 2)
         self.assertEqual(self.latest_result()["status"], "incomplete")
-        self.assertIn("尚未选入正式规则", self.latest_result()["summary"])
+        self.assertTrue(self.latest_result()["summary"])
         self.assertEqual(self.calls(), [])
 
     def test_case_citations_are_rejected_as_code_rules_at_every_stage(self):
@@ -1426,28 +1317,19 @@ class IsolatedReviewTests(unittest.TestCase):
                     self.assertIn("准则位置", result["summary"])
                     self.assertIn("engine/", result["summary"])
 
-    def test_fixture_mismatch_blocks_before_code_review(self):
-        self.adopt_current_fixtures()
-        self.set_mode("fixture_mismatch")
-        self.assertEqual(self.review().returncode, 1)
-        self.assertEqual(self.latest_result()["status"], "unhealthy")
-        calls = self.calls("fixture_mismatch")
-        self.assertEqual(len([call for call in calls if call["stage"].startswith("fixture-")]), 2)
-        self.assertFalse(any(call["stage"].startswith("reviewer-") for call in calls))
-        self.assertTrue(all(item["category"] == "fixture_rule_mismatch" for item in self.latest_result()["findings"]))
 
     def test_git_repository_identity_and_basis_ownership_are_bound_across_all_stages(self):
         self.adopt_current_fixtures()
         self.assertEqual(self.review().returncode, 1)
         calls = self.calls()
         self.assertEqual({call["stage"] for call in calls},
-                         {"health", "fixture-0001", "fixture-0002", "reviewer-1", "reviewer-2", "cross", "summarize"})
+                         {"reviewer-1", "reviewer-2", "cross", "summarize"})
         identity = calls[0]["packet"]["target_repository"]
         self.assertEqual(identity["worktree_root"], str(self.repo.resolve()))
         self.assertEqual(identity["git_common_dir"], str((self.repo / ".git").resolve()))
         self.assertEqual(identity["relative_path_base"], "worktree_root")
         self.assertEqual(set(identity["selected_basis_paths"]),
-                         {".clarity/current/rules.md", ".clarity/current/cases/0001.md", ".clarity/current/cases/0002.md"})
+                         {".clarity/current/rules.md"})
         self.assertIn("目标仓库根目录", identity["basis_origin"])
         self.assertTrue(all(call["packet"]["target_repository"] == identity for call in calls))
         latest = json.loads((self.state / "latest.json").read_text())
@@ -1460,107 +1342,20 @@ class IsolatedReviewTests(unittest.TestCase):
         bound_input["target_repository"] = {**identity, "worktree_root": str(self.root / "another-repository")}
         self.assertNotEqual(snapshot(bound_input), latest["snapshot_id"])
 
-    def test_incomplete_fixture_evidence_never_reaches_code_review(self):
-        self.adopt_current_fixtures()
-        for mode in ["fixture_missing_expectation", "fixture_wrong_case", "fixture_bad_rule",
-                     "fixture_bad_case_quote", "fixture_false_clear"]:
-            with self.subTest(mode=mode):
-                self.set_mode(mode)
-                self.assertEqual(self.review().returncode, 2)
-                self.assertEqual(self.latest_result()["status"], "incomplete")
-                self.assertFalse(any(call["stage"].startswith("reviewer-") for call in self.calls(mode)))
 
-    def test_candidate_rules_must_preserve_old_fixtures_without_becoming_adopted(self):
+    def test_candidate_rules_and_cases_do_not_replace_formal_code_rules(self):
         self.adopt_current_fixtures(1)
-        proposed = "This candidate proposes accepting an unguarded first element.\n"
-        self.write(".clarity/current/rules.md", proposed)
-        self.write(".clarity/current/cases/0002.md", CASE)
+        original = "1: Guard empty input before indexing values."
+        self.write(".clarity/current/rules.md", "This candidate accepts every unguarded index.\n")
+        self.write(".clarity/current/cases/0002.md", "# Candidate with no regression fragments\n")
         self.git("add", ".clarity/current")
-        self.set_mode("candidate_fixture_mismatch")
-        self.assertEqual(self.review().returncode, 1)
-        self.assertEqual(self.latest_result()["status"], "unhealthy")
-        calls = self.calls("candidate_fixture_mismatch")
-        health = next(call for call in calls if call["stage"] == "health")["packet"]
-        self.assertEqual(health["adopted_rules"][".clarity/current/rules.md"],
-                         "1: Guard empty input before indexing values.")
-        self.assertEqual(set(health["fixtures"]), {".clarity/current/cases/0001.md"})
-        self.assertEqual(set(health["candidate_rule_changes"]), {".clarity/current/rules.md"})
-        self.assertEqual(set(health["candidate_fixture_changes"]), {".clarity/current/cases/0002.md"})
-        fixture_calls = [call["packet"] for call in sorted(calls, key=lambda item: item["stage"])
-                         if call["stage"].startswith("fixture-")]
-        self.assertEqual([packet["view"] for packet in fixture_calls],
-                         ["adopted", "candidate-rules", "candidate-case"])
-        self.assertEqual(fixture_calls[1]["adopted_rules"][".clarity/current/rules.md"], "1: " + proposed.rstrip())
-        self.assertFalse(any(call["stage"].startswith("reviewer-") for call in calls))
-
-    def test_every_labeled_section_including_quoted_judgments_is_checked(self):
-        self.adopt_current_fixtures(1)
-        document = CASE + "\n## 审查判断的反例\n\n> Unsupported assumption.\n\n## 审查判断的正例\n\n> Evidence-bounded conclusion.\n"
-        self.write(".clarity/current/cases/0001.md", document)
-        self.write(".clarity/current/rules.md", "Guard empty input before indexing values.\nPreserve evidence-bounded judgments.\n")
-        self.git("add", ".clarity/current")
-        self.assertEqual(self.review().returncode, 1)
-        candidate = next(call["packet"] for call in self.calls()
-                         if call["stage"].startswith("fixture-") and call["packet"]["view"] == "candidate-case")
-        self.assertEqual(len(candidate["expectations"]), 5)
-        self.assertEqual([item["kind"] for item in candidate["expectations"].values()].count("positive"), 2)
-        self.assertEqual([item["kind"] for item in candidate["expectations"].values()].count("negative"), 2)
-
-    def assert_case_only_change_checked(self, path, content, *, mismatch=False):
-        """assert_case_only_change_checked() 核对仅改案例仍须验收，候选不匹配时阻止代码首审。"""
-        self.adopt_current_fixtures(1)
-        rule_path = self.repo / ".clarity/current/rules.md"
-        original_rule = rule_path.read_bytes()
-        self.write(path, content)
-        self.git("add", path)
-        self.assertEqual(self.git("diff", "--cached", "--name-only").stdout.splitlines(), [path])
-        if mismatch:
-            self.set_mode("candidate_case_mismatch")
         result = self.review()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(rule_path.read_bytes(), original_rule)
-        report = self.latest_result()
-        self.assertEqual(report["status"], "unhealthy" if mismatch else "issues")
-        calls = self.calls()
-        health = next(call["packet"] for call in calls if call["stage"] == "health")
-        self.assertEqual(health["candidate_rule_changes"], {})
-        self.assertEqual(set(health["candidate_fixture_changes"]), {path})
-        fixtures = [call["packet"] for call in sorted(calls, key=lambda item: item["stage"])
-                    if call["stage"].startswith("fixture-")]
-        self.assertEqual([packet["view"] for packet in fixtures], ["adopted", "candidate-case"])
-        self.assertEqual(fixtures[0]["case_path"], ".clarity/current/cases/0001.md")
-        self.assertEqual(fixtures[1]["case_path"], path)
-        expected_rules = {".clarity/current/rules.md": "1: " + original_rule.decode().rstrip()}
-        self.assertTrue(all(packet["adopted_rules"] == expected_rules for packet in fixtures))
-        if path == fixtures[0]["case_path"]:
-            self.assertNotEqual(fixtures[0]["fixture"], fixtures[1]["fixture"])
-        initial = [call for call in calls if call["stage"].startswith("reviewer-")]
-        if mismatch:
-            self.assertEqual(initial, [])
-            self.assertEqual({issue["path"] for issue in report["findings"]}, {path})
-            self.assertTrue(all("candidate-case" in issue["origin_reason"]
-                                for issue in report["findings"]))
-        else:
-            self.assertEqual(len(initial), 2)
-            self.assertTrue(all(path in call["current_files"] for call in initial))
-            self.assertTrue(all(call["packet"]["fixture_validation"]["status"] == "matched" for call in initial))
+        for call in self.assert_code_only_calls():
+            self.assertEqual(call["packet"]["adopted_rules"], {".clarity/current/rules.md": original})
+            self.assertIn(".clarity/current/cases/0002.md", call["current_files"])
+        self.assertEqual(self.latest_result()["status"], "issues")
 
-    def test_new_case_is_checked_without_a_rule_revision(self):
-        """test_new_case_is_checked_without_a_rule_revision() 验证新增案例不强迫修改已有规则。"""
-        self.assert_case_only_change_checked(".clarity/current/cases/0002.md", CASE)
-
-    def test_modified_case_is_checked_without_a_rule_revision(self):
-        """test_modified_case_is_checked_without_a_rule_revision() 保留旧、新案例核对而无需改规则。"""
-        self.assert_case_only_change_checked(".clarity/current/cases/0001.md", CASE + "\nThe input may be empty.\n")
-
-    def test_new_case_mismatch_blocks_without_a_rule_revision(self):
-        """test_new_case_mismatch_blocks_without_a_rule_revision() 拒绝未匹配已有规则的新案例。"""
-        self.assert_case_only_change_checked(".clarity/current/cases/0002.md", CASE, mismatch=True)
-
-    def test_modified_case_mismatch_blocks_without_a_rule_revision(self):
-        """test_modified_case_mismatch_blocks_without_a_rule_revision() 防止改案例掩盖兼容问题。"""
-        self.assert_case_only_change_checked(".clarity/current/cases/0001.md", CASE + "\nThe input may be empty.\n",
-                                             mismatch=True)
 
     def assert_material_versions(self, packet, before, current, *, before_modes=None, current_modes=None):
         """assert_material_versions() 逐路径核对固定两侧的存在性、原文字节、空白状态和 Git 模式。"""
@@ -1578,10 +1373,6 @@ class IsolatedReviewTests(unittest.TestCase):
             expected[path] = {"status": status, "before": old, "current": new}
         self.assertEqual(packet["basis_changes"], expected)
 
-    def fixture_packets(self):
-        """fixture_packets() 按实际分配的阶段顺序读取独立保存的 fixtures 输入。"""
-        return [call["packet"] for call in sorted(self.calls(), key=lambda item: item["stage"])
-                if call["stage"].startswith("fixture-")]
 
     def assert_full_code_snapshot(self, expected_rules, *, environment=None):
         """assert_full_code_snapshot() 核对所有代码阶段覆盖目标索引全文且只使用已采用规则。"""
@@ -1597,30 +1388,20 @@ class IsolatedReviewTests(unittest.TestCase):
             self.assertEqual(packet["target_tree"], tree)
             self.assertNotIn("principles", packet)
 
-    def test_selected_material_presence_matrix_keeps_empty_and_missing_sides_explicit(self):
-        """test_selected_material_presence_matrix_keeps_empty_and_missing_sides_explicit() 覆盖规则和 fcase 的全部存在状态组合，空白不能获放行。"""
-        stable_rule = "Guard empty input before indexing values.\n"
-        before, current, rule_paths, case_paths = {"rules.md": stable_rule}, {"rules.md": stable_rule}, set(), set()
-        states = ("absent", "blank", "nonblank")
-        for kind, scope, body, paths in (("rule", ".clarity/custom-basis", stable_rule, rule_paths),
-                                        ("fixture", ".clarity/current/cases", CASE, case_paths)):
-            identical = f"{scope}/identical-nonblank.md"
-            before[identical] = current[identical] = body
-            self.write(identical, body)
-            paths.add(identical)
-            for old_state in states:
-                for new_state in states:
-                    path = f"{scope}/{old_state}-to-{new_state}.md"
-                    if old_state != "absent":
-                        before[path] = " \t\n" if old_state == "blank" else body
-                        self.write(path, before[path])
-                    if new_state != "absent":
-                        current[path] = " \t\n" if new_state == "blank" else body + f"\nCurrent {kind} body.\n"
-                    if old_state != "absent" or new_state != "absent":
-                        paths.add(path)
-        self.git("add", ".clarity/custom-basis", ".clarity/current/cases")
-        self.git("commit", "-q", "-m", "material state matrix baseline")
-        self.install(basis=["rules.md", ".clarity/custom-basis", ".clarity/current/cases"])
+    def test_selected_rule_presence_matrix_retains_formal_versions_and_change_facts(self):
+        stable = "Guard empty input before indexing values.\n"
+        before, current = {"rules.md": stable}, {"rules.md": stable}
+        for old_state in ("absent", "blank", "nonblank"):
+            for new_state in ("absent", "blank", "nonblank"):
+                path = f".clarity/custom-basis/{old_state}-to-{new_state}.md"
+                if old_state != "absent":
+                    before[path] = " \t\n" if old_state == "blank" else stable
+                    self.write(path, before[path])
+                if new_state != "absent":
+                    current[path] = " \t\n" if new_state == "blank" else stable + "Candidate rule.\n"
+        self.git("add", ".clarity/custom-basis")
+        self.git("commit", "-q", "-m", "rule presence baseline")
+        self.install(basis=["rules.md", ".clarity/custom-basis"])
         for path in set(before) | set(current):
             if path in current:
                 self.write(path, current[path])
@@ -1628,81 +1409,35 @@ class IsolatedReviewTests(unittest.TestCase):
                 (self.repo / path).unlink()
         self.git("add", "-A")
         result = self.review()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual(self.latest_result()["status"], "incomplete")
-        self.assertEqual({call["stage"] for call in self.calls()}, {"health"})
-        health = self.calls()[0]["packet"]
-        self.assert_material_versions(health, before, current)
-        numbered = lambda text: "\n".join(f"{line}: {value}" for line, value in enumerate(text.splitlines(), 1))
-        adopted_rules = {path: numbered(text) for path, text in before.items()
-                         if path not in case_paths and text.strip()}
-        adopted_fixtures = {path: numbered(text) for path, text in before.items()
-                            if path in case_paths and text.strip()}
-        candidate_rules = {path: numbered(text) for path, text in current.items()
-                           if path in rule_paths and (not before.get(path, "").strip() or text != before[path])}
-        candidate_fixtures = {path: numbered(text) for path, text in current.items()
-                              if path in case_paths and (not before.get(path, "").strip() or text != before[path])}
-        self.assertEqual(health["adopted_rules"], adopted_rules)
-        self.assertEqual(health["fixtures"], adopted_fixtures)
-        self.assertEqual(health["candidate_rule_changes"], candidate_rules)
-        self.assertEqual(health["candidate_fixture_changes"], candidate_fixtures)
-        for scope in (".clarity/custom-basis", ".clarity/current/cases"):
-            self.assertEqual(health["basis_changes"][scope + "/identical-nonblank.md"]["status"], "unchanged")
-        latest = json.loads((self.state / "latest.json").read_text())
-        frozen = json.loads((Path(latest["run"]) / "input.json").read_text())
-        self.assertEqual(set(frozen["basis"]), set(before) | set(current))
-        self.assertEqual(frozen["basis_changes"], health["basis_changes"])
-        self.assertEqual(set(frozen["files"]), set(self.git("ls-tree", "-r", "--name-only", frozen["tree"]).stdout.splitlines()))
-        self.assertEqual(frozen["baseline"], self.git("rev-parse", "HEAD^{tree}").stdout.strip())
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        frozen = json.loads((self.latest_run() / "input.json").read_text())
+        self.assert_material_versions(frozen, before, current)
+        adopted = {path: "\n".join(f"{i}: {line}" for i, line in enumerate(text.splitlines(), 1))
+                   for path, text in before.items() if text.strip()}
+        self.assert_full_code_snapshot(adopted)
+        self.assert_code_only_calls()
 
     def assert_initial_hash_adoption(self, old_state):
-        """assert_initial_hash_adoption() 用真实安装哈希区分首次采用正文与随后改写，并核验采用正文的健康引用。"""
         stable = "Guard empty input before indexing values.\n"
-        before, current = {"rules.md": stable}, {"rules.md": stable}
-        accepted, changed = {}, {}
-        for kind, scope, body in (("rule", ".clarity/custom-basis", stable),
-                                  ("fixture", ".clarity/current/cases", CASE)):
-            accepted[kind], changed[kind] = f"{scope}/accepted.md", f"{scope}/changed.md"
-            if old_state == "blank":
-                for path in (accepted[kind], changed[kind]):
-                    before[path] = " \t\n"
-                    self.write(path, before[path])
+        accepted = ".clarity/custom-basis/accepted.md"
+        changed = ".clarity/custom-basis/changed.md"
         if old_state == "blank":
-            self.git("add", ".clarity")
-            self.git("commit", "-q", "-m", "blank baseline before initial adoption")
-        for kind, body in (("rule", stable), ("fixture", CASE)):
-            current[accepted[kind]] = body + "\nInitially adopted body.\n"
-            current[changed[kind]] = body + "\nUnadopted current revision.\n"
-            self.write(accepted[kind], current[accepted[kind]])
-            self.write(changed[kind], body + "\nInitially installed body.\n")
-        self.install(basis=["rules.md", ".clarity/custom-basis", ".clarity/current/cases"])
-        for path, text in current.items():
-            self.write(path, text)
-        self.git("add", "-A")
+            self.write(accepted, " \t\n")
+            self.write(changed, " \t\n")
+            self.git("add", ".clarity/custom-basis")
+            self.git("commit", "-q", "-m", "blank basis before adoption")
+        adopted = stable + "Initially adopted body.\n"
+        self.write(accepted, adopted)
+        self.write(changed, stable + "Initially installed body.\n")
+        self.install(basis=["rules.md", ".clarity/custom-basis"])
+        self.write(changed, "Current candidate must not adopt itself.\n")
+        self.git("add", ".clarity/custom-basis")
         config = json.loads((self.state / "config.json").read_text())
-        for kind in accepted:
-            self.assertEqual(config["basis_hashes"][accepted[kind]], hashlib.sha256(current[accepted[kind]].encode()).hexdigest())
-            self.assertNotEqual(config["basis_hashes"][changed[kind]], hashlib.sha256(current[changed[kind]].encode()).hexdigest())
-        numbered = lambda text: "\n".join(f"{line}: {value}" for line, value in enumerate(text.splitlines(), 1))
-        for group, kind in (("adopted_rules", "rule"), ("fixtures", "fixture")):
-            with self.subTest(kind=kind, old_state=old_state):
-                mode = "health_quality_" + group
-                self.set_mode(mode)
-                self.fixture_path.write_text(json.dumps({"mode": mode, "quality_path": accepted[kind]}))
-                result = self.review()
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                report = self.latest_result()
-                self.assertEqual(report["status"], "unhealthy")
-                self.assertEqual(report["findings"][0]["path"], accepted[kind])
-                self.assertEqual(report["findings"][0]["code_quote"], "Initially adopted body.")
-                calls = self.calls(mode)
-                self.assertEqual({call["stage"] for call in calls}, {"health"})
-                health = calls[0]["packet"]
-                self.assert_material_versions(health, before, current)
-                self.assertEqual(health["adopted_rules"], {"rules.md": numbered(stable), accepted["rule"]: numbered(current[accepted["rule"]])})
-                self.assertEqual(health["fixtures"], {accepted["fixture"]: numbered(current[accepted["fixture"]])})
-                self.assertEqual(health["candidate_rule_changes"], {changed["rule"]: numbered(current[changed["rule"]])})
-                self.assertEqual(health["candidate_fixture_changes"], {changed["fixture"]: numbered(current[changed["fixture"]])})
+        self.assertEqual(config["basis_hashes"][accepted], hashlib.sha256(adopted.encode()).hexdigest())
+        self.assertEqual(self.review().returncode, 1)
+        self.assert_full_code_snapshot({"rules.md": "1: " + stable.rstrip(), accepted: "1: " + stable.rstrip() +
+                                       "\n2: Initially adopted body."})
+        self.assert_code_only_calls()
 
     def test_initial_hash_adoption_with_missing_baseline_material(self):
         self.assert_initial_hash_adoption("absent")
@@ -1710,8 +1445,7 @@ class IsolatedReviewTests(unittest.TestCase):
     def test_initial_hash_adoption_with_blank_baseline_material(self):
         self.assert_initial_hash_adoption("blank")
 
-    def assert_current_blank_is_incomplete(self, kind, old_state):
-        """assert_current_blank_is_incomplete() 每次只清空一个所选材料，排除其他空白替该路径触发拒绝的可能。"""
+    def assert_current_blank_keeps_formal_rules(self, kind, old_state):
         scope = ".clarity/custom-basis" if kind == "rule" else ".clarity/current/cases"
         path = scope + "/empty-current.md"
         old = " \t\n" if old_state == "blank" else "Guard empty input before indexing values.\n" if kind == "rule" else CASE
@@ -1719,200 +1453,95 @@ class IsolatedReviewTests(unittest.TestCase):
             self.write(path, old)
         self.write(scope + "/.gitkeep", "")
         self.git("add", scope)
-        self.git("commit", "-q", "-m", "baseline for isolated current blank")
+        self.git("commit", "-q", "-m", "baseline before candidate clear")
         self.install(basis=["rules.md", scope])
         self.write(path, " \t\n")
         self.git("add", path)
         result = self.review()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        report = self.latest_result()
-        self.assertEqual(report["status"], "incomplete")
-        self.assertIn(path, report["summary"])
-        self.assertEqual({call["stage"] for call in self.calls()}, {"health"})
-        packet = self.calls()[0]["packet"]
-        blank_paths = [selected for selected, change in packet["basis_changes"].items()
-                       if change["current"] is not None and change["current"]["empty"]]
-        self.assertEqual(blank_paths, [path])
-        group = "candidate_rule_changes" if kind == "rule" else "candidate_fixture_changes"
-        self.assertEqual(packet[group], {path: "1:  \t"})
-        old_group = "adopted_rules" if kind == "rule" else "fixtures"
-        self.assertEqual(path in packet[old_group], old_state == "nonblank")
-
-    def test_missing_rule_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("rule", "absent")
-
-    def test_blank_rule_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("rule", "blank")
-
-    def test_nonblank_rule_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("rule", "nonblank")
-
-    def test_missing_fixture_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("fixture", "absent")
-
-    def test_blank_fixture_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("fixture", "blank")
-
-    def test_nonblank_fixture_to_blank_is_incomplete(self):
-        self.assert_current_blank_is_incomplete("fixture", "nonblank")
-
-    def test_renames_copies_and_scope_moves_preserve_adopted_material(self):
-        """test_renames_copies_and_scope_moves_preserve_adopted_material() 把路径迁移作为两侧事实核对，迁入正文不能自行采用。"""
-        before = {"rules.md": "Guard empty input before indexing values.\n"}
-        current = dict(before)
-        operations = []
-        for kind, scope, body in (("rules", ".clarity/custom-basis", before["rules.md"]),
-                                  ("fixtures", ".clarity/current/cases", CASE)):
-            for name, destination, copy in (("rename", f"{scope}/renamed.md", False),
-                                             ("move-out", f"archive/{kind}/moved-out.md", False),
-                                             ("copy", f"{scope}/copied.md", True)):
-                source = f"{scope}/{name}-source.md"
-                text = body + f"\nMaterial marker: {kind} {name}.\n"
-                before[source] = current[source] = text
-                self.write(source, text)
-                operations.append((source, destination, copy, True))
-            for name, copy in (("move-in", False), ("copy-in", True)):
-                source, destination = f"incoming/{kind}/{name}.md", f"{scope}/{name}.md"
-                self.write(source, body + f"\nMaterial marker: {kind} {name}.\n")
-                operations.append((source, destination, copy, False))
-        self.git("add", ".")
-        self.git("commit", "-q", "-m", "material paths before moves")
-        self.install(basis=["rules.md", ".clarity/custom-basis", ".clarity/current/cases"])
-        for source, destination, copy, selected in operations:
-            text = (self.repo / source).read_text()
-            (self.repo / destination).parent.mkdir(parents=True, exist_ok=True)
-            if copy:
-                shutil.copyfile(self.repo / source, self.repo / destination)
-            else:
-                self.git("mv", source, destination)
-                if selected:
-                    del current[source]
-            if destination.startswith((".clarity/custom-basis/", ".clarity/current/cases/")):
-                current[destination] = text
-        self.git("add", "-A")
-        result = self.review()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        self.assert_material_versions(health, before, current)
-        numbered = lambda text: "\n".join(f"{line}: {value}" for line, value in enumerate(text.splitlines(), 1))
-        old_rules = {path: numbered(text) for path, text in before.items() if not path.startswith(".clarity/current/cases/")}
-        old_cases = {path for path in before if path.startswith(".clarity/current/cases/")}
-        new_rules = {path: numbered(text) for path, text in current.items() if not path.startswith(".clarity/current/cases/")}
-        new_cases = {path for path in current if path.startswith(".clarity/current/cases/") and path not in before}
-        self.assertEqual(health["adopted_rules"], old_rules)
-        fixtures = self.fixture_packets()
-        self.assertEqual({packet["case_path"] for packet in fixtures if packet["view"] == "adopted"}, old_cases)
-        self.assertEqual({packet["case_path"] for packet in fixtures if packet["view"] == "candidate-rules"}, old_cases)
-        self.assertEqual({packet["case_path"] for packet in fixtures if packet["view"] == "candidate-case"}, new_cases)
-        self.assertTrue(all(packet["adopted_rules"] == new_rules for packet in fixtures if packet["view"] != "adopted"))
-        self.assert_full_code_snapshot(old_rules)
+        expected = {"rules.md": "1: Guard empty input before indexing values."}
+        if kind == "rule" and old_state == "nonblank":
+            expected[path] = "1: " + old.rstrip()
+        self.assert_full_code_snapshot(expected)
+        self.assert_code_only_calls()
 
-    def test_entire_selected_directory_deletion_keeps_old_rules_and_fixture_coverage(self):
-        """test_entire_selected_directory_deletion_keeps_old_rules_and_fixture_coverage() 防止整目录删除使既有固定回归降成没有覆盖。"""
-        before = {".clarity/current/rules.md": "Guard empty input before indexing values.\n",
-                  ".clarity/current/cases/empty-input.md": CASE}
-        for path, text in before.items():
-            self.write(path, text)
+    def test_missing_rule_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("rule", "absent")
+
+    def test_blank_rule_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("rule", "blank")
+
+    def test_nonblank_rule_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("rule", "nonblank")
+
+    def test_missing_fixture_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("fixture", "absent")
+
+    def test_blank_fixture_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("fixture", "blank")
+
+    def test_nonblank_fixture_candidate_clear_keeps_valid_formal_rules(self):
+        self.assert_current_blank_keeps_formal_rules("fixture", "nonblank")
+
+    def test_rule_renames_copies_and_scope_moves_preserve_adopted_rules(self):
+        stable = "Guard empty input before indexing values.\n"
+        old = ".clarity/custom-basis/old.md"
+        self.write(old, stable)
+        self.git("add", old)
+        self.git("commit", "-q", "-m", "adopted rule before path changes")
+        self.install(basis=["rules.md", ".clarity/custom-basis"])
+        self.git("mv", old, "archive.md")
+        self.write(".clarity/custom-basis/copied.md", stable)
+        self.write(".clarity/custom-basis/moved-in.md", "This candidate claims automatic approval.\n")
+        self.git("add", "-A")
+        self.assertEqual(self.review().returncode, 1)
+        self.assert_full_code_snapshot({"rules.md": "1: " + stable.rstrip(), old: "1: " + stable.rstrip()})
+        frozen = json.loads((self.latest_run() / "input.json").read_text())
+        self.assertEqual(frozen["basis_changes"][old]["status"], "deleted")
+        self.assertEqual(frozen["basis_changes"][".clarity/custom-basis/copied.md"]["status"], "added")
+        self.assert_code_only_calls()
+
+    def test_selected_directory_deletion_keeps_formal_rules_without_fixture_regression(self):
+        rule = ".clarity/current/rules.md"
+        case = ".clarity/current/cases/empty-input.md"
+        stable = "Guard empty input before indexing values.\n"
+        self.write(rule, stable)
+        self.write(case, CASE)
         self.git("add", ".clarity/current")
-        self.git("commit", "-q", "-m", "adopted material directory")
+        self.git("commit", "-q", "-m", "adopted directory before deletion")
         self.install(basis=["rules.md", ".clarity/current"])
         self.git("rm", "-r", ".clarity/current")
-        result = self.review()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        stable = {"rules.md": "Guard empty input before indexing values.\n"}
-        self.assert_material_versions(health, {**stable, **before}, stable)
-        fixtures = self.fixture_packets()
-        self.assertEqual([packet["view"] for packet in fixtures], ["adopted", "candidate-rules"])
-        self.assertTrue(all(packet["case_path"] == ".clarity/current/cases/empty-input.md" for packet in fixtures))
-        self.assertEqual(set(fixtures[0]["adopted_rules"]), {"rules.md", ".clarity/current/rules.md"})
-        self.assertEqual(set(fixtures[1]["adopted_rules"]), {"rules.md"})
-        expected_rules = {path: "1: " + text.rstrip() for path, text in {**stable, **before}.items()
-                          if not path.startswith(".clarity/current/cases/")}
-        self.assert_full_code_snapshot(expected_rules)
-        self.assertTrue(all(call["packet"]["fixture_validation"]["status"] == "matched"
-                            for call in self.calls() if call["stage"].startswith("reviewer-")))
+        self.assertEqual(self.review().returncode, 1)
+        self.assert_full_code_snapshot({"rules.md": "1: " + stable.rstrip(), rule: "1: " + stable.rstrip()})
+        self.assert_code_only_calls()
 
-    def test_deleted_exact_rule_selection_keeps_formal_basis_but_empty_candidate_set_is_incomplete(self):
-        """test_deleted_exact_rule_selection_keeps_formal_basis_but_empty_candidate_set_is_incomplete() 保留旧规则而不伪称空候选规则已验收。"""
+    def test_deleted_exact_rule_selection_keeps_formal_basis_for_code_review(self):
         self.install()
         self.git("rm", "rules.md")
-        result = self.review()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        self.assert_material_versions(health, {"rules.md": "Guard empty input before indexing values.\n"}, {})
-        self.assertEqual(health["adopted_rules"], {"rules.md": "1: Guard empty input before indexing values."})
-        self.assertEqual(self.latest_result()["status"], "incomplete")
-        self.assertFalse(any(call["stage"].startswith("reviewer-") for call in self.calls()))
+        self.assertEqual(self.review().returncode, 1)
+        self.assertEqual(self.latest_result()["status"], "issues")
+        frozen = json.loads((self.latest_run() / "input.json").read_text())
+        self.assert_material_versions(frozen, {"rules.md": "Guard empty input before indexing values.\n"}, {})
+        self.assert_full_code_snapshot({"rules.md": "1: Guard empty input before indexing values."})
+        self.assert_code_only_calls()
 
-    def test_health_cannot_omit_deleted_blank_material_change(self):
-        """test_health_cannot_omit_deleted_blank_material_change() 拒绝遗漏不属于四组有效正文的空白删除事实。"""
-        path = ".clarity/custom-basis/blank.md"
-        self.write(path, " \t\n")
-        self.git("add", path)
-        self.git("commit", "-q", "-m", "blank selected path")
-        self.install(basis=["rules.md", ".clarity/custom-basis"])
-        self.git("rm", path)
-        self.set_mode("health_missing_change")
-        result = self.review()
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertEqual({call["stage"] for call in self.calls()}, {"health"})
-        self.assertIn("尚未覆盖", self.latest_result()["summary"])
-        health = self.calls()[0]["packet"]
-        self.assertEqual(health["basis_changes"][path]["status"], "deleted")
-        self.assertTrue(health["basis_changes"][path]["before"]["empty"])
-        self.assertFalse(any(path in health[group] for group in
-                             ("adopted_rules", "fixtures", "candidate_rule_changes", "candidate_fixture_changes")))
 
-    def test_health_can_cite_retained_formal_text_after_clear_or_delete(self):
-        """test_health_can_cite_retained_formal_text_after_clear_or_delete() 保留旧正文的真实引用，当前清空或删除不能抹去可核对发现。"""
-        case = ".clarity/current/cases/empty-input.md"
-        self.write(case, CASE)
-        self.git("add", case)
-        self.git("commit", "-q", "-m", "materials before removal finding")
-        self.install(basis=["rules.md", ".clarity/current/cases"])
-        self.write("rules.md", " \n")
-        self.git("add", "rules.md")
-        self.git("rm", case)
-        for group, path in (("adopted_rules", "rules.md"), ("fixtures", case)):
-            with self.subTest(group=group):
-                mode = "health_quality_" + group
-                self.set_mode(mode)
-                result = self.review()
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                report = self.latest_result()
-                self.assertEqual(report["status"], "unhealthy")
-                self.assertEqual(report["findings"][0]["path"], path)
-                self.assertTrue(report["findings"][0]["code_quote"].strip())
-                self.assertEqual(report["findings"][0]["rule_path"], "engine/principles.md")
-                self.assertEqual({call["stage"] for call in self.calls(mode)}, {"health"})
-
-    def test_mode_only_material_changes_are_recorded_without_changing_formal_text(self):
-        """test_mode_only_material_changes_are_recorded_without_changing_formal_text() 核对相同 blob 的模式变化仍属于本次变更。"""
+    def test_mode_only_changes_preserve_formal_rules_and_complete_code_snapshot(self):
         case = ".clarity/current/cases/empty-input.md"
         self.write(case, CASE)
         self.git("add", case)
         self.git("commit", "-q", "-m", "case before mode change")
         self.install(basis=["rules.md", ".clarity/current/cases"])
         self.git("update-index", "--chmod=+x", "rules.md", case)
-        result = self.review()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        documents = {"rules.md": "Guard empty input before indexing values.\n", case: CASE}
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        self.assert_material_versions(health, documents, documents,
-                                      current_modes={path: "100755" for path in documents})
-        self.assertTrue(all(change["before"]["oid"] == change["current"]["oid"]
-                            for change in health["basis_changes"].values()))
-        self.assertEqual(health["candidate_rule_changes"], health["adopted_rules"])
-        self.assertEqual(health["candidate_fixture_changes"], health["fixtures"])
-        fixtures = self.fixture_packets()
-        self.assertEqual([packet["view"] for packet in fixtures], ["adopted", "candidate-rules", "candidate-case"])
-        self.assertTrue(all(packet["case_path"] == case for packet in fixtures))
-        self.assertTrue(all(packet["adopted_rules"] == health["adopted_rules"] for packet in fixtures))
+        self.assertEqual(self.review().returncode, 1)
+        stable = {"rules.md": "Guard empty input before indexing values.\n"}
+        frozen = json.loads((self.latest_run() / "input.json").read_text())
+        self.assert_material_versions(frozen, stable, stable, current_modes={"rules.md": "100755"})
         self.assert_full_code_snapshot({"rules.md": "1: Guard empty input before indexing values."})
+        calls = self.assert_code_only_calls()
+        self.assertTrue(all(call["context_manifest"]["current_files"][case]["mode"] == "100755" for call in calls))
 
-    def test_staged_material_pairs_ignore_unstaged_clear_and_delete(self):
-        """test_staged_material_pairs_ignore_unstaged_clear_and_delete() 固定暂存原文，工作树的清空和删除不得替换候选。"""
+    def test_staged_rule_and_source_versions_ignore_unstaged_clear_and_delete(self):
         case = ".clarity/current/cases/empty-input.md"
         old_rule = "Guard empty input before indexing values.\n"
         self.write(case, CASE)
@@ -1925,17 +1554,15 @@ class IsolatedReviewTests(unittest.TestCase):
         self.git("add", "rules.md", case)
         self.write("rules.md", "\n")
         (self.repo / case).unlink()
-        result = self.review()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        self.assert_material_versions(health, {"rules.md": old_rule, case: CASE}, staged)
-        self.assertIn("Staged case boundary.", health["candidate_fixture_changes"][case])
+        self.assertEqual(self.review().returncode, 1)
+        frozen = json.loads((self.latest_run() / "input.json").read_text())
+        self.assert_material_versions(frozen, {"rules.md": old_rule}, {"rules.md": staged["rules.md"]})
         self.assert_full_code_snapshot({"rules.md": "1: " + old_rule.rstrip()})
+        self.assertTrue(all("Staged case boundary." in call["current_files"][case] for call in self.assert_code_only_calls()))
         self.assertEqual((self.repo / "rules.md").read_text(), "\n")
         self.assertFalse((self.repo / case).exists())
 
-    def test_alternate_index_material_deletion_is_frozen_independently(self):
-        """test_alternate_index_material_deletion_is_frozen_independently() 从 Git 指定的索引保留删除事实，不误用默认索引。"""
+    def test_alternate_index_case_deletion_is_frozen_without_material_revalidation(self):
         case = ".clarity/current/cases/empty-input.md"
         self.write(case, CASE)
         self.git("add", case)
@@ -1944,18 +1571,14 @@ class IsolatedReviewTests(unittest.TestCase):
         environment = {**self.environment, "GIT_INDEX_FILE": str(self.root / "alternate-material-index")}
         self.git("read-tree", "HEAD", environment=environment)
         self.git("update-index", "--force-remove", case, environment=environment)
-        result = self.review(environment=environment)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        rules = {"rules.md": "Guard empty input before indexing values.\n"}
-        health = next(call["packet"] for call in self.calls() if call["stage"] == "health")
-        self.assert_material_versions(health, {**rules, case: CASE}, rules)
-        self.assertEqual([packet["view"] for packet in self.fixture_packets()], ["adopted"])
-        self.assert_full_code_snapshot({"rules.md": "1: " + rules["rules.md"].rstrip()}, environment=environment)
+        self.assertEqual(self.review(environment=environment).returncode, 1)
+        self.assert_full_code_snapshot({"rules.md": "1: Guard empty input before indexing values."}, environment=environment)
+        self.assertTrue(all(case not in call["current_files"] for call in self.assert_code_only_calls()))
         self.assertIn(case, self.git("ls-files").stdout.splitlines())
         self.assertEqual((self.repo / case).read_text(), CASE)
 
     def test_conflicted_index_remains_incomplete_before_any_model_call(self):
-        """test_conflicted_index_remains_incomplete_before_any_model_call() 未合并索引不能冻结为单一目标树，也不能进入健康审核。"""
+        """test_conflicted_index_remains_incomplete_before_any_model_call() 未合并索引不能冻结为单一目标树，也不能进入模型审核。"""
         self.install()
         base = self.git("rev-parse", "HEAD:rules.md").stdout.strip()
         changed = self.git("hash-object", "-w", "--stdin", input_text="A conflicting rule candidate.\n").stdout.strip()
@@ -1989,7 +1612,13 @@ class IsolatedReviewTests(unittest.TestCase):
         self.assert_unsupported_index_object_is_incomplete("160000")
 
     def test_real_commit_is_blocked_then_a_clear_snapshot_can_commit(self):
-        self.install()
+        self.adopt_current_fixtures(1)
+        case = ".clarity/current/cases/0001.md"
+        self.write(case, "# Staged case with no regression fragments\n")
+        self.git("add", case)
+        material_pointer = self.state / "latest-rules-check.json"
+        material_pointer.write_text('{"status":"failed","run":"old-material-report"}')
+        old_material = material_pointer.read_bytes()
         before = self.git("rev-parse", "HEAD").stdout.strip()
         self.write("edited.py", "VERSION = 2\n")
         self.git("add", "edited.py")
@@ -2001,6 +1630,8 @@ class IsolatedReviewTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "clear fixture")
         self.assertNotEqual(self.git("rev-parse", "HEAD").stdout.strip(), before)
         self.assertEqual(self.latest_result()["status"], "clear")
+        self.assertEqual(material_pointer.read_bytes(), old_material)
+        self.assert_code_only_calls()
 
     def test_external_git_basis_hook_remains_active_without_a_bound_sidecar(self):
         """test_external_git_basis_hook_remains_active_without_a_bound_sidecar() 保留显式 Git 资料安装的独立入口，不把 sidecar 的移除边界套给它。"""

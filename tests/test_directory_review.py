@@ -19,10 +19,15 @@ from test_acp_flow import FAKE_ACP
 DIRECTORY_ACP = FAKE_ACP.replace(
     '        record.update(health=health,',
     '''        mutation = script.with_suffix(".mutation.json")
-        if health and mutation.exists():
-            changed = json.loads(mutation.read_text())
-            Path(changed["target"]).write_text(changed["content"])
-            mutation.unlink()
+        if not health:
+            try:
+                claimed = script.with_suffix(".mutation.claimed")
+                mutation.rename(claimed)
+            except FileNotFoundError:
+                pass
+            else:
+                changed = json.loads(claimed.read_text())
+                Path(changed["target"]).write_text(changed["content"])
         record.update(health=health,''',
 )
 
@@ -112,8 +117,8 @@ class DirectoryReviewTests(unittest.TestCase):
         self.assertEqual(source['excluded_paths']['dist/'], 'gitignore')
         self.assertEqual(source['excluded_paths']['node_modules/'], 'gitignore')
         prompts = [call for call in self.calls() if call['method'] == 'session/prompt']
-        self.assertEqual(len(prompts), 5)
-        self.assertEqual(sum(call['health'] for call in prompts), 1)
+        self.assertEqual(len(prompts), 4)
+        self.assertFalse(any(call['health'] for call in prompts))
         self.assertTrue(all(call['covered_paths'] == ['.gitignore', 'identity.py']
                             for call in prompts if not call['health']))
         expected_context = {'current': {'.gitignore': ignored.decode('utf-8'),
@@ -166,7 +171,8 @@ class DirectoryReviewTests(unittest.TestCase):
         source = json.loads((directory / 'input.json').read_text())
         self.assertEqual(source['unreviewed_files'], report['unreviewed_files'])
         calls = [call for call in self.calls() if call['method'] == 'session/prompt']
-        self.assertEqual(len(calls), 5)
+        self.assertEqual(len(calls), 4)
+        self.assertFalse(any(call['health'] for call in calls))
         for call in calls:
             if not call['health']:
                 self.assertEqual(call['packet']['unreviewed_files'], report['unreviewed_files'])

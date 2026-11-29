@@ -33,21 +33,25 @@ def rendered_sidecar_makefile() -> bytes:
     """
     return """.PHONY: review review-staged review-install review-rules review-rules-quality review-fixtures-quality review-engine review-respond review-engine-respond
 
+# 日常代码审核只应用正式 rules，材料维护不是前置条件。
 review:
 	@python3 .clarity/engine/runner/review.py review --target HEAD
 
 review-staged:
 	@python3 .clarity/engine/runner/review.py review --target index
 
+# 规则维护分别核对固定答案与编写质量，不产生代码审核结论。
 review-rules:
 	@python3 .clarity/engine/runner/review.py check-rules
 
 review-rules-quality:
 	@python3 .clarity/engine/runner/review.py check-rules-quality
 
+# 案例维护只按同一份 Principles 检查完整案例的编写质量。
 review-fixtures-quality:
 	@python3 .clarity/engine/runner/review.py check-fixtures-quality
 
+# 显式组合依次维护案例质量、规则质量和固定回归，不接入日常审核。
 review-engine:
 	@python3 .clarity/engine/runner/review.py maintain
 

@@ -22,7 +22,7 @@ import time
 
 from model_common import ModelFailure
 from model import agent_settings, create_model, model_config
-from install import engine_sources, engine_digest, ENGINE_BASIS_ROOT, InstallError, local_basis, prepare_review, review_location
+from install import engine_sources, engine_digest, ENGINE_BASIS_ROOT, InstallError, prepare_review, review_location
 from directory_snapshot import read_snapshot
 from source_content import decode_source
 
@@ -68,15 +68,25 @@ def repository_identity(repo, basis, local=False, *, directory=False):
     if directory:
         return {"worktree_root": str(repo.resolve()), "git_common_dir": None, "source_kind": "directory",
                 "relative_path_base": "worktree_root", "selected_basis_paths": sorted(basis),
-                "basis_origin": "代码来自本次冻结的目录文本，不要求 Git 或已跟踪文件；没有交付版本历史。正式规则来自此目录首次明确采用并保存的本机原文，候选资料与其分别核对。"}
+                "basis_origin": "代码来自本次冻结的目录文本，不要求 Git 或已跟踪文件；没有交付版本历史。正式规则来自此目录明确采用并保存的本机原文，未采用的候选资料不补充本次代码准则。"}
     root = Path(git(repo, "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    origin = ("所有文件键及依据路径均相对于此目标仓库根目录；代码来自固定 Git 目标树和基线树。正式依据是首次手动审核明确采用并保存于配置的本机原文，候选依据来自本次冻结的本机资料；本机资料的 sha256 标识不是 Git 对象。"
+    origin = ("所有文件键及依据路径均相对于此目标仓库根目录；代码来自固定 Git 目标树和基线树。正式规则来自明确采用并保存于配置的本机原文；本任务不读取未采用的本机候选资料来补充准则，本机原文的 sha256 标识不是 Git 对象。"
               if local else "所有文件键及依据路径均相对于此目标仓库根目录；正式与候选依据由调用器从该仓库的固定目标树和基线树按显式选择取得，正式版本按基线或已采用原文哈希确定。")
     common = Path(git(root, "rev-parse", "--git-common-dir").decode().strip())
     common = common.resolve() if common.is_absolute() else (root / common).resolve()
     return {"worktree_root": str(root), "git_common_dir": str(common),
             "relative_path_base": "worktree_root", "selected_basis_paths": sorted(basis),
             "basis_origin": origin}
+
+
+def same_repository_identity(recorded, actual):
+    """same_repository_identity() 核对记录归属，不让可读来源说明的改写拒绝同一项目的旧回应。
+
+    仅排除说明文字；目录、Git 公共目录、来源类型、路径基准、依据路径及其他身份字段仍逐项相等。
+    本层不决定规则效力，原始身份与规则版本继续由保存记录和快照绑定。
+    """
+    return ({key: value for key, value in recorded.items() if key != "basis_origin"}
+            == {key: value for key, value in actual.items() if key != "basis_origin"})
 
 
 def tree_id(repo, target):
@@ -131,11 +141,18 @@ def same_version(old, new):
     return old is not None and new is not None and (old["oid"], old["mode"]) == (new["oid"], new["mode"])
 
 
-def basis_pairs(before, current, config):
-    """basis_pairs() 从固定新旧树选取资料对，None 只表示不存在，空白文件仍保留。
+def fixture_path(path, cases_root):
+    """fixture_path() 只按已声明的案例根目录识别 fixture，不撤销其他显式产品规则。"""
+    root = cases_root.rstrip("/")
+    return path == root or path.startswith(root + "/")
+
+
+def basis_pairs(before, current, config, *, cases_root=CURRENT_CASES):
+    """basis_pairs() 从固定新旧树选取规则对，None 只表示不存在，空白文件仍保留。
 
     目录选择按两树路径展开；旧清单保留明确路径，双方均缺失才是无法取材。
-    本层只确定文件变化，不因正文为空取消旧依据，也不决定候选能否采用。
+    在读取条目内容前排除已声明的 fixtures，使旧混合配置不成为代码任务的材料门禁。
+    本层只确定规则变化，不因候选正文为空取消旧依据，也不决定候选能否采用。
     """
     selections = config.get("basis_selections")
     paths = config.get("basis", [])
@@ -145,6 +162,8 @@ def basis_pairs(before, current, config):
                               for selected in selections) and Path(path).name != ".gitkeep")
     pairs = {}
     for path in paths:
+        if fixture_path(path, cases_root):
+            continue
         if path == ENGINE_BASIS_ROOT or path.startswith(ENGINE_BASIS_ROOT + "/"):
             raise Incomplete(tr('Engine materials cannot be used as product rules: ') + path)
         old, new = before.get(path), current.get(path)
@@ -152,7 +171,7 @@ def basis_pairs(before, current, config):
             raise Incomplete(tr('Both snapshots lack the selected basis: ') + path)
         pairs[path] = (old, new)
     if not pairs:
-        raise Incomplete(tr('No formal rules or cases have been selected for the target repository'))
+        raise Incomplete(tr('No formal rules were selected; fixtures test rules and cannot replace them in code review'))
     return pairs
 
 
@@ -278,7 +297,7 @@ def account_for(previous, output):
 def make_prompt(role, packet, instruction, prior=None, texts=None):
     """make_prompt() 按角色声明实际交付的资料，仅在反证阶段追加其他审核者结论。
 
-    健康阶段区分规则与检验材料，不承诺完整代码上下文；代码阶段另有完整目标覆盖要求。
+    代码阶段只使用正式规则与冻结事实，不以材料质量或固定案例验收作为开始条件。
     """
     texts = texts or {"workflow.md": (ENGINE / "workflow.md").read_text(),
                       "prompts/" + role + ".md": (ENGINE / "prompts" / (role + ".md")).read_text()}
@@ -314,7 +333,7 @@ target_repository是调用器向目标Git确认的身份；文件及依据路径
 code_quote和rule_quote各取其指定行内原文片段，不含行号前缀。origin按前后语义标为pre_existing/introduced/modified/uncertain，不能仅凭是否在diff分类。
 pre_existing必须给基线位置baseline_line；其他来源无可靠基线位置时填0。没有依据的偏好不得报问题。
 所有文件与规则均有行号。current_files是完整本次树；baseline_changed_files含前版不同/删除文件；unchanged_paths在基线内容与当前相同。
-fixture_validation.status=matched只证明同快照已检查的固定材料与规则匹配，逐例记录和理由另行保存；no_coverage表示没有样例、未形成fixtures覆盖，不能说规则已经通过或匹配fixtures验收。只选rules的配置可继续代码审核，不增案例数量门槛；这两种状态都不构成追加代码规范。候选规则或案例通过兼容核对也不改变adopted_rules。
+本次只执行代码审核，不执行材料编写质量检查或固定案例回归，也不要求这些维护结果作为开始条件。当前未采用的规则或案例变化不改变adopted_rules；必要判据不足时说明实际缺口，不从外部fixtures补标准。
 只有实际审完、无未决问题、可解释已覆盖内容才返回clear。缺材料返回incomplete。
 一次向人展开一类不等于内部只保留一类：findings保存全部保留问题；current_category只选其中一类。
 交叉反证/汇总必须逐项保留旧id，或在resolved里说明解除/合并的具体理由，不能偷偷删项或凭多数票。
@@ -965,10 +984,10 @@ def render(report, directory):
 
 
 def review(repo, target, baseline, config, state, config_path=None, *, directory_input=None):
-    """review() 先按同一原则检查规则与案例编写质量、核对兼容性，再按规则审核完整当前树。
+    """review() 按明确采用的规则审核完整当前树，独立首审后交叉反证并汇总。
 
     案例仍作为待审文件完整覆盖，但不进入代码审核的规则引用集合。
-    后续代码阶段只接收同版验收的匹配状态，完整逐例记录单独保存。
+    材料质量与固定案例回归有独立入口，不决定本任务能否开始，也不自动采用候选规则。
     """
     if config.get("basis_reset"):
         raise Incomplete(tr('Review materials were recreated; run make review to adopt the current local materials before committing.'))
@@ -978,6 +997,7 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
     if config.get("engine_digest") != actual_engine:
         raise Incomplete(tr('Runtime engine differs from the installed version; verify and reinstall before using candidate changes as approval'))
     directory_mode = directory_input is not None
+    cases_root = config.get("cases_root", CURRENT_CASES)
     unreviewed_files = {"current": {}, "baseline": {}}
     if directory_mode:
         current_tree, baseline_tree = "sha256:" + digest(directory_input), None
@@ -989,42 +1009,45 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         before = read_tree(repo, baseline_tree, unreviewed=unreviewed_files["baseline"])
         selections = ((config.get("basis_selections") or config.get("basis", []))
                       if config.get("basis_source") != "local" else [])
-        # 规则及案例不能因解码失败从采用集合消失，或被误报为一次正常删除。
+        # 正式规则不能因解码失败从采用集合消失；案例只保留普通快照的未审资源边界。
         for files in unreviewed_files.values():
             for path in files:
-                if any(path == selected or path.startswith(selected.rstrip("/") + "/")
-                       for selected in selections):
+                if not fixture_path(path, cases_root) and any(
+                        path == selected or path.startswith(selected.rstrip("/") + "/") for selected in selections):
                     raise Incomplete(tr('Selected review material cannot be decoded reliably: ') + path)
     if not current:
         if any(unreviewed_files.values()):
             return unreviewed_only_review(repo, state, unreviewed_files, tree=current_tree,
                                           baseline=baseline_tree, directory_input=directory_input)
         raise Incomplete(tr('Review target has no tracked text; it cannot pass automatically'))
-    local_materials = None
-    if config.get("basis_source") == "local":
+    local_source = config.get("basis_source") == "local"
+    if local_source:
         if config.get("basis_worktree") != str(repo.resolve()):
             raise Incomplete(tr('Local review rules belong to another worktree; the saved adoption cannot be reused here.'))
         adopted = config.get("basis_snapshot")
         if not isinstance(adopted, dict) or not adopted:
             raise Incomplete(tr('Saved local review rules are missing or invalid.'))
-        for name, entry in adopted.items():
+        # 已保存原文是本轮正式输入；同一映射配对只展开既有选择，不读取当前未采用的候选资料。
+        # 旧配置里的案例条目在内容校验前排除，保留它们不等于本次执行材料专项检查。
+        pairs = basis_pairs(adopted, adopted, config, cases_root=cases_root)
+        for name, (entry, _) in pairs.items():
             if (not isinstance(entry, dict) or not isinstance(entry.get("text"), str)
                     or entry.get("mode") not in {"100644", "100755"}
                     or entry.get("oid") != "sha256:" + hashlib.sha256(entry["text"].encode()).hexdigest()):
                 raise Incomplete(tr('Saved local review rules are missing or invalid.'))
-        local_materials = local_basis(repo, config["basis_selections"], config.get("basis_ignored", {}))
-        pairs = basis_pairs(adopted, local_materials, config)
+        rules = {name: entry for name, (entry, _) in pairs.items() if entry["text"].strip()}
+        # 本任务没有比较本机候选正文，不能把保存的正式原文冒称为当前工作树未变。
+        changes = {}
     else:
-        pairs = basis_pairs(before, current, config)
+        pairs = basis_pairs(before, current, config, cases_root=cases_root)
+        rules, _, changes = basis_materials(pairs, config)
     basis = list(pairs)
-    rules, candidate_rules, changes = basis_materials(pairs, config)
     if not rules:
         raise Incomplete(tr('Only new candidate rules are available; the owner must adopt them explicitly before they can govern the same change'))
-    cases_root = config.get("cases_root", CURRENT_CASES)
-    code_rules = {p: f for p, f in rules.items() if not p.startswith(cases_root)}
+    code_rules = rules
     responses_file = state / "responses.json"
     responses = json.loads(responses_file.read_text()) if responses_file.exists() else []
-    repository = repository_identity(repo, basis, local_materials is not None, directory=directory_mode)
+    repository = repository_identity(repo, basis, local_source, directory=directory_mode)
     resolved_model = agent_settings(config)
     # 解码后的视图统一为文本；原编码仍影响源码规则，不能让 UTF-8 投影冒充原文件编码。
     baseline_changed = {p: f for p, f in before.items() if not same_version(f, current.get(p))}
@@ -1034,8 +1057,6 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
     identity = {"tree": current_tree, "baseline": baseline_tree, "config": config,
                 "model_config": model_config(resolved_model),
                 "workflow": digest(texts), "responses": responses, "target_repository": repository}
-    if local_materials is not None:
-        identity["local_materials"] = local_materials
     if directory_mode:
         identity["excluded_paths"] = directory_input["excluded"]
     if any(unreviewed_files.values()):
@@ -1046,6 +1067,7 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
     directory = state / "runs" / snapshot
     directory.mkdir(parents=True, exist_ok=True)
     save(directory / "input.json", {**identity, "target": target, "basis": basis, "basis_changes": changes,
+                                   "adopted_rules": {p: {"oid": f["oid"], "mode": f["mode"]} for p, f in code_rules.items()},
                                    "files": {p: f["oid"] for p, f in current.items()}})
     # 原文仍由本次固定输入持有并用于引用核验；Pi/Codex 通过只读视图取材，其他 Agent 保持正文交付。
     # 本次只启用已验证的 Pi/Codex 原生取材；其他 ACP Agent 继续原来的封闭正文交付。
@@ -1083,132 +1105,80 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         raise Incomplete(tr('Complete snapshot exceeds this trial entry input capacity; batching must be implemented first; nothing was truncated or automatically passed'))
     model = create_model(resolved_model)
     pending_findings = []
-    incomplete_scope = tr('basis health check and subsequent review')
+    incomplete_scope = tr('independent code review, cross-check, and summary')
     try:
-        if not code_rules:
-            raise Incomplete(tr('No formal rules were selected; fixtures test rules and cannot replace them in health or code review'))
-        principles = {"engine/principles.md": {"text": texts["principles.md"]}}
-        health_materials = {path: old if old is not None else new for path, (old, new) in pairs.items()}
-        # 首次采用的可能是当前非空正文，不能误用旧空白版本校验其引用。
-        health_materials.update(rules)
-        health_packet = {"snapshot_id": snapshot, "target_repository": repository,
-                         "engine_model": packet["engine_model"],
-                         "principles": {p: numbered(f["text"]) for p, f in principles.items()},
-                         "adopted_rules": packet["adopted_rules"],
-                         "fixtures": {p: numbered(f["text"]) for p, f in rules.items() if p.startswith(cases_root)},
-                         "candidate_rule_changes": {p: numbered(f["text"]) for p, f in candidate_rules.items()
-                                                    if not p.startswith(cases_root)},
-                         "candidate_fixture_changes": {p: numbered(f["text"]) for p, f in candidate_rules.items()
-                                                       if p.startswith(cases_root)},
-                         "basis_changes": changes,
-                         "source_context": {str(Path(p).parent / "README.md"): numbered(current[str(Path(p).parent / "README.md")]["text"])
-                                            for p in rules if str(Path(p).parent / "README.md") in current},
-                         "human_responses": responses}
-        health = run_stage(model, directory, "health", make_prompt("health", health_packet,
-                           "按同一份principles检查正式/候选rules和完整fcase的编写质量，另核对真实变更、冲突与漂移。covered_paths覆盖四组正文及basis_changes的路径并集；可用返回usable。", texts=texts),
-                           snapshot, health_materials, rules, code_rules,
-                           candidate_files=candidate_rules, principles=principles)
-        if (health["status"] not in {"usable", "unhealthy"}
-                or set(health["unresolved_ids"]) - {f["id"] for f in health["findings"]}):
-            raise Incomplete(tr('Health stage did not explicitly conclude whether the basis is usable or needs clarification'))
-        pending_findings.extend(health["findings"])
-        if health["status"] == "unhealthy":
-            result = health
-        else:
-            empty_current = [path for path, (_, new) in pairs.items() if new is not None and not new["text"].strip()]
-            if empty_current:
-                raise Incomplete(tr('Selected material is empty; it cannot serve as a valid basis or be silently skipped: ') + "、".join(empty_current))
-            incomplete_scope = tr('fixture compatibility checks and subsequent code review')
-            proposed_rules = {path: new for path, (_, new) in pairs.items()
-                              if new is not None and not path.startswith(cases_root)}
-            fixtures = check_fixtures(model, directory, snapshot, rules, candidate_rules, responses, texts, repository,
-                                      pending_findings, proposed_rules=proposed_rules, cases_root=cases_root)
-            if fixtures["findings"]:
-                result = {"snapshot_id": snapshot, "status": "unhealthy", "covered_paths": list(rules),
-                          "findings": fixtures["findings"], "resolved": [],
-                          "unresolved_ids": [f["id"] for f in fixtures["findings"]],
-                          "current_category": "fixture_rule_mismatch",
-                          "summary": "固定案例与规则不一致，尚未进入目标代码首审。",
-                          "incomplete_reason": ""}
-            else:
-                result = None
-        if health["status"] == "usable" and result is None:
-            incomplete_scope = tr('independent code review, cross-check, and summary')
-            # 初审者不继承健康审核会话，必须显式交付同快照的已完成健康记录。
-            packet["basis_health"] = health
-            packet["fixture_validation"] = {key: fixtures[key] for key in ("snapshot_id", "status")}
-            count = config.get("reviewers", 2)
-            if not isinstance(count, int) or not 2 <= count <= 8:
-                raise Incomplete(tr('The number of independent reviewers must be between 2 and 8'))
-            scope_instruction = ("独立首审。covered_paths必须覆盖context.json中current_files的全部原项目路径。"
-                                 if context is not None else "独立首审。covered_paths必须覆盖current_files的全部路径。")
-            prompt = make_prompt("review", packet, scope_instruction, texts=texts)
-            initial, review_errors = [], []
-            retained = [[] for _ in range(count)]
-            with ThreadPoolExecutor(max_workers=count) as pool:
-                futures = [pool.submit(run_stage, model, directory, f"reviewer-{i + 1}", prompt,
-                                       snapshot, current, current, code_rules, context=context,
-                                       retained_results=retained[i] if context is not None else None) for i in range(count)]
-                # 收齐已启动的首审；一个调用失败，不代表其他调用已经验证的发现不存在。
-                for i, future in enumerate(futures, 1):
-                    try:
-                        output = future.result()
-                        if output["status"] not in {"clear", "issues"}:
-                            raise Incomplete(tr('Independent first review did not produce a verifiable code assessment'))
-                        if set(output["unresolved_ids"]) - {f["id"] for f in output["findings"]}:
-                            raise Incomplete(tr('Independent first reviews still contain undecidable items'))
-                        for item in output["findings"]:
-                            item["id"] = f"reviewer-{i}:" + item["id"]
-                        output["unresolved_ids"] = [f"reviewer-{i}:" + old for old in output["unresolved_ids"]]
-                        initial.append(output)
-                        pending_findings.extend(output["findings"])
-                        if context is not None:
-                            require_context_delivery(directory, f"reviewer-{i}", context)
-                    except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError) as error:
-                        if context is not None:
-                            pending_findings = retained_context_findings(
-                                pending_findings, retained[i - 1], prefix=f"reviewer-{i}:")
-                        review_errors.append(f"reviewer-{i}：{error}")
-            save(directory / "independent-reviews.json", initial)
-            if review_errors:
-                raise Incomplete("；".join(review_errors))
-            findings = [item for output in initial for item in output["findings"]]
-            incomplete_scope = tr('cross-check and summary')
-            cross_retained = []
-            try:
-                cross = run_stage(model, directory, "cross", make_prompt("review", packet,
-                                  "独立初判已完成，现在逐项寻找反证。全范围再核对，不能按票数判断。保留每个旧id的去向。", initial, texts),
-                                  snapshot, current, current, code_rules, context=context,
-                                  previous_findings=findings if context is not None else None,
-                                  retained_results=cross_retained if context is not None else None)
-                account_for(findings, cross)
-            except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
-                if context is not None:
-                    pending_findings = retained_context_findings(pending_findings, cross_retained)
-                raise
-            if cross["status"] not in {"clear", "issues"}:
-                raise Incomplete(tr('Cross-check did not complete the code assessment'))
-            pending_findings = list(cross["findings"])
+        count = config.get("reviewers", 2)
+        if not isinstance(count, int) or not 2 <= count <= 8:
+            raise Incomplete(tr('The number of independent reviewers must be between 2 and 8'))
+        scope_instruction = ("独立首审。covered_paths必须覆盖context.json中current_files的全部原项目路径。"
+                             if context is not None else "独立首审。covered_paths必须覆盖current_files的全部路径。")
+        prompt = make_prompt("review", packet, scope_instruction, texts=texts)
+        initial, review_errors = [], []
+        retained = [[] for _ in range(count)]
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            futures = [pool.submit(run_stage, model, directory, f"reviewer-{i + 1}", prompt,
+                                   snapshot, current, current, code_rules, context=context,
+                                   retained_results=retained[i] if context is not None else None) for i in range(count)]
+            # 收齐已启动的首审；一个调用失败，不代表其他调用已经验证的发现不存在。
+            for i, future in enumerate(futures, 1):
+                try:
+                    output = future.result()
+                    if output["status"] not in {"clear", "issues"}:
+                        raise Incomplete(tr('Independent first review did not produce a verifiable code assessment'))
+                    if set(output["unresolved_ids"]) - {f["id"] for f in output["findings"]}:
+                        raise Incomplete(tr('Independent first reviews still contain undecidable items'))
+                    for item in output["findings"]:
+                        item["id"] = f"reviewer-{i}:" + item["id"]
+                    output["unresolved_ids"] = [f"reviewer-{i}:" + old for old in output["unresolved_ids"]]
+                    initial.append(output)
+                    pending_findings.extend(output["findings"])
+                    if context is not None:
+                        require_context_delivery(directory, f"reviewer-{i}", context)
+                except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError) as error:
+                    if context is not None:
+                        pending_findings = retained_context_findings(
+                            pending_findings, retained[i - 1], prefix=f"reviewer-{i}:")
+                    review_errors.append(f"reviewer-{i}：{error}")
+        save(directory / "independent-reviews.json", initial)
+        if review_errors:
+            raise Incomplete("；".join(review_errors))
+        findings = [item for output in initial for item in output["findings"]]
+        incomplete_scope = tr('cross-check and summary')
+        cross_retained = []
+        try:
+            cross = run_stage(model, directory, "cross", make_prompt("review", packet,
+                              "独立初判已完成，现在逐项寻找反证。全范围再核对，不能按票数判断。保留每个旧id的去向。", initial, texts),
+                              snapshot, current, current, code_rules, context=context,
+                              previous_findings=findings if context is not None else None,
+                              retained_results=cross_retained if context is not None else None)
+            account_for(findings, cross)
+        except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
             if context is not None:
-                require_context_delivery(directory, "cross", context)
-            incomplete_scope = tr('summary')
-            summary_retained = []
-            try:
-                result = run_stage(model, directory, "summarize", make_prompt("summarize", packet,
-                                   "核对全部初审及反证，保留cross中的每项id或给解除理由；选一类向人提问，其他发现不得丢失。",
-                                   [*initial, cross], texts), snapshot, current, current, code_rules, context=context,
-                                   previous_findings=cross["findings"] if context is not None else None,
-                                   retained_results=summary_retained if context is not None else None)
-                account_for(cross["findings"], result)
-            except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
-                if context is not None:
-                    pending_findings = retained_context_findings(pending_findings, summary_retained)
-                raise
-            if result["status"] not in {"clear", "issues"}:
-                raise Incomplete(tr('Summary did not produce a verifiable code assessment'))
+                pending_findings = retained_context_findings(pending_findings, cross_retained)
+            raise
+        if cross["status"] not in {"clear", "issues"}:
+            raise Incomplete(tr('Cross-check did not complete the code assessment'))
+        pending_findings = list(cross["findings"])
+        if context is not None:
+            require_context_delivery(directory, "cross", context)
+        incomplete_scope = tr('summary')
+        summary_retained = []
+        try:
+            result = run_stage(model, directory, "summarize", make_prompt("summarize", packet,
+                               "核对全部初审及反证，保留cross中的每项id或给解除理由；选一类向人提问，其他发现不得丢失。",
+                               [*initial, cross], texts), snapshot, current, current, code_rules, context=context,
+                               previous_findings=cross["findings"] if context is not None else None,
+                               retained_results=summary_retained if context is not None else None)
+            account_for(cross["findings"], result)
+        except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
             if context is not None:
-                pending_findings = list(result["findings"])
-                require_context_delivery(directory, "summarize", context)
+                pending_findings = retained_context_findings(pending_findings, summary_retained)
+            raise
+        if result["status"] not in {"clear", "issues"}:
+            raise Incomplete(tr('Summary did not produce a verifiable code assessment'))
+        if context is not None:
+            pending_findings = list(result["findings"])
+            require_context_delivery(directory, "summarize", context)
         incomplete_scope = tr('final feedback and input consistency check')
         if result["findings"] and result["current_category"] not in {f["category"] for f in result["findings"]}:
             raise Incomplete(tr('Current feedback category has no retained finding'))
@@ -1226,10 +1196,8 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
             raise Incomplete(tr('Target snapshot changed during review; an old verdict cannot approve new content'))
         if not directory_mode and tree_id(repo, baseline) != baseline_tree:
             raise Incomplete(tr('Comparison baseline changed during review; finding provenance must be checked again'))
-        if repository_identity(repo, basis, local_materials is not None, directory=directory_mode) != repository:
+        if repository_identity(repo, basis, local_source, directory=directory_mode) != repository:
             raise Incomplete(tr('Target repository identity changed during review; results cannot be reused across repositories'))
-        if local_materials is not None and local_basis(repo, config["basis_selections"], config.get("basis_ignored", {})) != local_materials:
-            raise Incomplete(tr('Local review materials changed during review; rerun with the complete new input.'))
         if engine_digest({p: path.read_bytes() for p, path in engine_sources(ENGINE).items()}) != actual_engine:
             raise Incomplete(tr('Shared engine changed during review; stage results from different versions cannot be mixed'))
         if config_path and json.loads(config_path.read_text()) != config:
@@ -1429,7 +1397,9 @@ def main():
                 source = json.loads((directory / "input.json").read_text())
                 identity = repository_identity(repo, source["basis"], config.get("basis_source") == "local",
                                                directory=source["target_repository"].get("source_kind") == "directory")
-                if (source["target_repository"] != identity or latest.get("target_repository", identity) != identity
+                recorded_identity = source["target_repository"]
+                if (not same_repository_identity(recorded_identity, identity)
+                        or not same_repository_identity(latest.get("target_repository", recorded_identity), identity)
                         or result["snapshot_id"] != latest["snapshot_id"] or result["status"] != latest["status"]):
                     raise Incomplete(tr('Latest code review belongs to another worktree or its pointer and result disagree; response was not saved'))
                 if result["status"] not in {"issues", "unhealthy"}:
@@ -1438,7 +1408,7 @@ def main():
                 responses = json.loads(path.read_text()) if path.exists() else []
                 if not isinstance(responses, list):
                     raise Incomplete(tr('Code-review response record is not a list'))
-                responses.append({"snapshot_id": latest["snapshot_id"], "target_repository": identity,
+                responses.append({"snapshot_id": latest["snapshot_id"], "target_repository": recorded_identity,
                                   "category": result["current_category"],
                                   "findings": [f for f in result["findings"] if f["category"] == result["current_category"]],
                                   "human_text": response_text(args), "time": time.time()})
