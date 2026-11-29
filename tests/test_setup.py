@@ -336,12 +336,16 @@ class SidecarSetupTests(unittest.TestCase):
         legacy_makefile = make.rendered_sidecar_makefile()
         installer = self.source / "engine/runner/install.py"
         new_files = {"engine/runner/install.py": installer.read_bytes()}
-        directory_dependencies = b'"directory_snapshot.py", "make_integration.py", "release.py", '
-        self.assertEqual(new_files["engine/runner/install.py"].count(directory_dependencies), 1)
-        # 旧布局尚无目录审核及发布资料模块，依赖清单与缺失文件一并构造，保留真实缺失检查。
-        installer.write_bytes(new_files["engine/runner/install.py"].replace(directory_dependencies, b"", 1))
+        legacy_installer = new_files["engine/runner/install.py"]
+        # 旧布局尚无目录快照、解码及发布模块；逐项移除依赖，不把清单中相邻项目的排列当成版本身份。
+        for dependency in ("directory_snapshot.py", "source_content.py", "make_integration.py", "release.py"):
+            token = ('"' + dependency + '", ').encode()
+            self.assertEqual(legacy_installer.count(token), 1)
+            legacy_installer = legacy_installer.replace(token, b"", 1)
+        installer.write_bytes(legacy_installer)
         for name in ("setup.py", "engine/runner/make_integration.py", "engine/runner/test_make_integration.py",
                      "engine/runner/directory_snapshot.py", "engine/runner/test_directory_snapshot.py",
+                     "engine/runner/source_content.py", "engine/runner/test_source_content.py",
                      "engine/runner/release.py", "engine/runner/test_release.py", "engine/release.json"):
             path = self.source / name
             if path.exists():
@@ -361,7 +365,7 @@ class SidecarSetupTests(unittest.TestCase):
                           "--repo", str(self.host), "--basis", ".clarity/current/rules.md",
                           "--codex-bin", sys.executable, "--model", "legacy-custom-model",
                           "--reviewers", "3", "--timeout", "41"])
-        for name in ("directory_snapshot.py", "make_integration.py", "release.py"):
+        for name in ("directory_snapshot.py", "source_content.py", "make_integration.py", "release.py"):
             self.assertFalse((sidecar / "engine/runner" / name).exists())
             self.assertFalse((self.host / ".git/clarity/engine/runner" / name).exists())
         hooks = self.host / ".git/hooks"
