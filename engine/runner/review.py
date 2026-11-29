@@ -1026,6 +1026,11 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
     responses = json.loads(responses_file.read_text()) if responses_file.exists() else []
     repository = repository_identity(repo, basis, local_materials is not None, directory=directory_mode)
     resolved_model = agent_settings(config)
+    # 解码后的视图统一为文本；原编码仍影响源码规则，不能让 UTF-8 投影冒充原文件编码。
+    baseline_changed = {p: f for p, f in before.items() if not same_version(f, current.get(p))}
+    source_encodings = {version: {path: record["encoding"] for path, record in files.items()
+                                  if record.get("encoding", "utf-8") != "utf-8"}
+                        for version, files in (("current", current), ("baseline", baseline_changed))}
     identity = {"tree": current_tree, "baseline": baseline_tree, "config": config,
                 "model_config": model_config(resolved_model),
                 "workflow": digest(texts), "responses": responses, "target_repository": repository}
@@ -1035,13 +1040,14 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         identity["excluded_paths"] = directory_input["excluded"]
     if any(unreviewed_files.values()):
         identity["unreviewed_files"] = unreviewed_files
+    if any(source_encodings.values()):
+        identity["source_encodings"] = source_encodings
     snapshot = digest(identity)
     directory = state / "runs" / snapshot
     directory.mkdir(parents=True, exist_ok=True)
     save(directory / "input.json", {**identity, "target": target, "basis": basis, "basis_changes": changes,
                                    "files": {p: f["oid"] for p, f in current.items()}})
     # 原文仍由本次固定输入持有并用于引用核验；Pi/Codex 通过只读视图取材，其他 Agent 保持正文交付。
-    baseline_changed = {p: f for p, f in before.items() if not same_version(f, current.get(p))}
     # 本次只启用已验证的 Pi/Codex 原生取材；其他 ACP Agent 继续原来的封闭正文交付。
     context = ({"current": current, "baseline": baseline_changed}
                if resolved_model["agent"] in {"pi", "codex"} else None)
@@ -1058,6 +1064,13 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
         packet["baseline_changed_files"] = {p: numbered(f["text"]) for p, f in baseline_changed.items()}
     if directory_mode:
         packet["excluded_paths"] = directory_input["excluded"]
+    if any(source_encodings.values()):
+        packet["source_encodings"] = source_encodings
+        packet["source_encoding_note"] = (
+            "Source text has been decoded for reading. The projected files use UTF-8, which does not establish "
+            "the encoding of the original files. source_encodings records the BOM-identified original UTF-16 "
+            "or UTF-32 family for these paths; it does not specify byte order. Use this original encoding "
+            "information when evaluating applicable rules, rather than inferring it from the text view.")
     if any(unreviewed_files.values()):
         packet["unreviewed_files"] = unreviewed_files
         packet["input_limits"] = (

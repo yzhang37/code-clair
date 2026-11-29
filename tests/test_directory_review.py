@@ -203,10 +203,13 @@ class DirectoryReviewTests(unittest.TestCase):
         source = json.loads((directory / 'input.json').read_text())
         self.assertEqual(report['status'], 'clear')
         self.assertNotIn('unreviewed_files', report)
+        self.assertEqual(source['source_encodings'], {'current': {'wide.py': 'utf-16'}, 'baseline': {}})
         self.assertEqual(source['files']['wide.py'], 'sha256:' + hashlib.sha256(raw).hexdigest())
         for call in (call for call in self.calls() if call['method'] == 'session/prompt'):
             if not call['health']:
                 self.assertEqual(call['context']['current'], {'wide.py': text})
+                self.assertEqual(call['packet']['source_encodings'], source['source_encodings'])
+                self.assertIn('does not establish', call['packet']['source_encoding_note'])
 
     def test_nested_unicode_files_and_saved_preferences_are_preserved(self):
         self.fill_rules()

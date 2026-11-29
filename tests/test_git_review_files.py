@@ -98,6 +98,25 @@ class GitReviewFileTests(unittest.TestCase):
                     self.assertNotIn(name, report.get("covered_paths", []))
                 self.assertIn(name, (directory / "report.md").read_text())
 
+    def assert_source_encodings(self, report, directory, expected=None):
+        """assert_source_encodings() 核对原编码随输入和实际模型请求交付，不从 UTF-8 投影反推原文件编码。"""
+        source = json.loads((directory / "input.json").read_text())
+        code = [call for call in self.prompt_calls(report["snapshot_id"]) if call["stage"] != "health"]
+        self.assertEqual(len(code), 4)
+        if expected is None:
+            self.assertNotIn("source_encodings", source)
+            for call in code:
+                self.assertNotIn("source_encodings", call["packet"])
+                self.assertNotIn("source_encoding_note", call["packet"])
+        else:
+            self.assertEqual(source["source_encodings"], expected)
+            for call in code:
+                self.assertEqual(call["packet"]["source_encodings"], expected)
+                note = call["packet"]["source_encoding_note"]
+                self.assertIn("decoded", note)
+                self.assertIn("does not establish", note)
+                self.assertIn("does not specify byte order", note)
+
     def test_unchanged_class_and_bitmap_do_not_stop_source_review_or_erase_findings(self):
         """test_unchanged_class_and_bitmap_do_not_stop_source_review_or_erase_findings() 以未变资源隔离新门槛，保留原源码质疑。"""
         self.commit_files("Existing compiled and image resources", {
@@ -114,6 +133,7 @@ class GitReviewFileTests(unittest.TestCase):
         self.assertTrue(all(item["path"] == "legacy.py" and item["code_quote"] == "    return values[0]"
                             for item in report["findings"]))
         self.assert_code_stages(report, {"legacy.py": "def first(values):\n    return values[0]\n"}, {})
+        self.assert_source_encodings(report, directory)
         before_calls = len(self.calls())
         again, repeated, repeated_directory = self.review()
         self.assertEqual(again.returncode, 2)
@@ -148,6 +168,8 @@ class GitReviewFileTests(unittest.TestCase):
         self.assert_code_stages(report, {"legacy.py": FIXED, "legacy-encoding.txt": decoded},
                                 {"legacy.py": "def first(values):\n    return values[0]\n",
                                  "becomes-binary.txt": "BEFORE = True\n"})
+        self.assert_source_encodings(report, directory,
+                                     {"current": {"legacy-encoding.txt": "utf-16"}, "baseline": {}})
 
     def test_unknown_encoding_does_not_invent_a_utf8_text_or_a_pass(self):
         self.commit_files("Unknown encoded text", {"legacy.py": FIXED.encode(),
@@ -158,15 +180,17 @@ class GitReviewFileTests(unittest.TestCase):
                                {"current": {"legacy-encoding.txt"}, "baseline": {"legacy-encoding.txt"}})
         self.assertEqual(report["code_review_status"], "clear")
         self.assert_code_stages(report, {"legacy.py": FIXED}, {})
+        self.assert_source_encodings(report, directory)
 
     def test_bom_encoded_text_is_decoded_without_changing_its_git_identity(self):
         """test_bom_encoded_text_is_decoded_without_changing_its_git_identity() 审核已确定编码的正文，原 oid 仍指向原始字节。"""
         decoded = "# 明确编码的源码\ndef identity(value):\n    return value\n"
+        baseline, baseline_encoding = None, None
         for encoding, bom in (("utf-16-be", codecs.BOM_UTF16_BE), ("utf-32-le", codecs.BOM_UTF32_LE)):
             with self.subTest(encoding=encoding):
                 raw = bom + decoded.encode(encoding)
-                self.commit_files("Known BOM " + encoding, {"legacy.py": raw})
-                completed, report, directory = self.review()
+                commit = self.commit_files("Known BOM " + encoding, {"legacy.py": raw})
+                completed, report, directory = self.review(baseline=baseline)
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 self.assertEqual(report["status"], "clear")
                 self.assertFalse(any(report.get("unreviewed_files", {}).values()))
@@ -174,7 +198,13 @@ class GitReviewFileTests(unittest.TestCase):
                 self.assertEqual(source["files"]["legacy.py"], self.git(self.host, "rev-parse", "HEAD:legacy.py"))
                 for call in self.prompt_calls(report["snapshot_id"]):
                     if call["stage"] != "health":
-                        self.assertEqual(call["context"], {"current": {"legacy.py": decoded}, "baseline": {}})
+                        self.assertEqual(call["context"], {"current": {"legacy.py": decoded},
+                                         "baseline": {"legacy.py": decoded} if baseline is not None else {}})
+                family = encoding.rsplit("-", 1)[0]
+                self.assert_source_encodings(report, directory,
+                    {"current": {"legacy.py": family},
+                     "baseline": {"legacy.py": baseline_encoding} if baseline is not None else {}})
+                baseline, baseline_encoding = commit, family
 
     def test_all_binary_snapshot_records_unreviewed_files_without_calling_a_model(self):
         (self.host / "legacy.py").unlink()
