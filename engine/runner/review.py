@@ -1329,7 +1329,10 @@ def main():
                 child.add_argument("--stage", choices=["rules-quality", "fixtures-quality", "rules-regression"],
                                    help=tr('Respond to one maintenance stage; default is current_stage from the latest report.'))
     import shlex
-    args = parser.parse_args([*sys.argv[1:], *shlex.split(os.environ.get("CLARITY_REVIEW_ARGS", ""))])
+    arguments = sys.argv[1:]
+    if arguments and arguments[0] in {"review", "status", "resume", "pause"}:
+        arguments = [*arguments, *shlex.split(os.environ.get("CLARITY_REVIEW_ARGS", ""))]
+    args = parser.parse_args(arguments)
     repo = Path(args.repo).resolve()
     if args.command in {"check-rules", "check-rules-quality", "check-fixtures-quality", "maintain", "maintain-respond"}:
         try:

@@ -315,6 +315,13 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertIn("image.bmp", {item["path"] for item in result["limitations"]})
         self.assertEqual(next(item for item in result["assessments"] if item["path"] == "image.bmp")["status"], "not_reviewable")
 
+    def test_direct_hook_does_not_inherit_make_scope_after_sidecar_removal(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        result = subprocess.run([os.sys.executable, str(Path(tasks.__file__).with_name("review.py")),
+            "hook", "pre-commit", "--repo", str(self.repo)], capture_output=True, text=True,
+            env={**os.environ, "CLARITY_REVIEW_ARGS": "--include an-old-make-scope.py --target old-ref"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
