@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 import copy
+import hashlib
 import json
 import math
 import os
@@ -32,6 +33,7 @@ class _ReviewClient:
         self.first_messages = {}
         self.startup_text = None
         self.violation = None
+        self.replaying = False
 
     def record(self, kind, **values):
         """record() 保存已解析的 ACP 过程，保留调用证据而不解释审核结论。"""
@@ -83,12 +85,18 @@ class _ReviewClient:
         value = update.model_dump(mode="json", by_alias=True, exclude_none=True)
         kind = value.get("sessionUpdate")
         category = ("tool" if kind in {"tool_call", "tool_call_update"} else
-                    "plan" if kind == "plan" else
+                    "plan" if kind in {"plan", "plan_update", "plan_removed"} else
+                    "compaction" if kind in {"compaction_update", "compaction_summary_chunk"} else
+                    "notice" if kind == "notice" else
                     "message" if kind == "agent_message_chunk" else
                     "thought" if kind == "agent_thought_chunk" else "state")
-        self.record("session/update", session_id=session_id, category=category, update=value)
+        self.record("session/update", session_id=session_id, category=category, update=value,
+                    **({"replayed": True} if self.replaying else {}))
         if self.session_id is not None and session_id != self.session_id:
             self.violation = "ACP update belongs to another session"
+            return
+        if self.replaying:
+            # session/load 会重放旧消息；它们是恢复证据，不能充当本轮新回答、读取或启动通知。
             return
         if kind == "agent_message_chunk" and self._startup_notification(session_id, value):
             return
@@ -112,7 +120,8 @@ class _ReviewClient:
         elif kind not in {
             "agent_message_chunk", "agent_thought_chunk", "user_message_chunk",
             "available_commands_update", "current_mode_update", "config_option_update",
-            "session_info_update", "usage_update", "plan",
+            "session_info_update", "usage_update", "plan", "plan_update", "plan_removed",
+            "compaction_update", "compaction_summary_chunk", "notice",
         }:
             self.violation = "ACP agent emitted an unsupported review update"
 
@@ -161,7 +170,7 @@ async def _stop_process(process):
 
 
 class AcpModel:
-    """AcpModel 在新会话中通过通用 ACP 协议交换审核材料，不解析各家 CLI 输出。"""
+    """AcpModel 通过通用 ACP 协议创建或恢复隔离审核会话，不解析各家 CLI 输出。"""
 
     def __init__(self, command: list[str], model: str | None = None, timeout: float | None = 300,
                  *, environment: dict[str, str] | None = None, cwd: Path | None = None,
@@ -169,7 +178,7 @@ class AcpModel:
                  instructions: str | None = None, max_request_chars: int | None = None,
                  startup_metadata_path: tuple[str, ...] | None = None,
                  reply_feedback: Callable[[str], str | None] | None = None,
-                 max_feedback_turns: int = 1):
+                 max_feedback_turns: int = 1, session_dir: Path | None = None):
         """__init__() 保存已选择的 Agent 启动方式，供应商认证和原生协议由现成适配器负责。"""
         if (not isinstance(command, list) or not command
                 or any(not isinstance(item, str) or not item or "\0" in item for item in command)):
@@ -213,6 +222,58 @@ class AcpModel:
         self.startup_metadata_path = startup_metadata_path
         self.reply_feedback = reply_feedback
         self.max_feedback_turns = max_feedback_turns
+        if session_dir is not None and (not allow_tools or cwd is None):
+            raise ValueError("Persistent review sessions require an explicit frozen context")
+        self.session_dir = Path(session_dir).absolute() if session_dir is not None else None
+
+    def _session_record(self, work_root, stage_scope):
+        """_session_record() 只恢复同一阶段目录中与启动配置及冻结视图一致的会话标识。
+
+        缺失、损坏或输入变化时明确新建；认证和连接故障不在本层伪装为可恢复记录问题。
+        记录只含绑定摘要和会话 ID，不写认证环境或源码；读取成本与元数据大小成正比。
+        """
+        binding = hashlib.sha256(json.dumps({"command": self.command, "model": self.model,
+            "binary": (self.environment or {}).get("CODEX_PATH"), "stage": str(stage_scope),
+            "cwd": str(work_root), "instructions": self.instructions}, sort_keys=True).encode()).hexdigest()
+        if self.session_dir is None:
+            return binding, None, "disabled"
+        self.session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.session_dir.is_symlink() or not self.session_dir.is_dir():
+            raise ModelFailure("Persistent session directory must be an ordinary directory")
+        path = self.session_dir / "session.json"
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return binding, None, "missing_record"
+        with os.fdopen(descriptor, "r", encoding="utf-8") as source:
+            try:
+                record = json.load(source)
+            except (ValueError, UnicodeError):
+                return binding, None, "invalid_record"
+        if (not isinstance(record, dict) or record.get("schema") != 1
+                or not isinstance(record.get("session_id"), str) or not record["session_id"].strip()):
+            return binding, None, "invalid_record"
+        if record.get("binding") != binding:
+            return binding, None, "binding_changed"
+        return binding, record["session_id"], None
+
+    def _save_session(self, binding, session_id):
+        """_save_session() 在首次 prompt 前原子记录会话，使 worker 故障后仍能请求原生恢复。"""
+        if self.session_dir is None:
+            return
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.session_dir,
+                                             prefix=".session-", delete=False) as output:
+                temporary = Path(output.name)
+                os.fchmod(output.fileno(), 0o600)
+                json.dump({"schema": 1, "binding": binding, "session_id": session_id}, output)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.replace(self.session_dir / "session.json")
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _check_request_chars(self, request):
         """_check_request_chars() 对完整待发文本应用启动层已核实的字符上限，超限时不截断审核证据。"""
@@ -220,8 +281,8 @@ class AcpModel:
             raise ModelFailure(f"ACP review request contains {len(request)} characters, exceeding configured "
                                f"limit {self.max_request_chars}; the stage is incomplete")
 
-    async def _exchange(self, process, work_root, client, request):
-        """_exchange() 完成握手、新建会话和一次审核，只接受正常结束的最终文字回答。
+    async def _exchange(self, process, work_root, client, request, stage_scope):
+        """_exchange() 完成握手、创建或恢复会话和一次审核，只接受正常结束的最终文字回答。
 
         模型仅在明确选择时覆盖；选择使用 Agent 公布的配置项，不把某一家模型名写入协议层。
         SDK 负责 ACP 帧和消息类型，本文本、完成状态及后续结果校验决定能否收取回答。
@@ -229,7 +290,7 @@ class AcpModel:
         反馈不会授予工具权限，封闭材料核对可重交回答而不必开放额外资料或重启审核。
         最后正文仍交由原有 JSON、结构及调用方核验决定结果，不把反馈发出当成缺口已补齐。
         """
-        from acp import PROTOCOL_VERSION, connect_to_agent
+        from acp import PROTOCOL_VERSION, RequestError, connect_to_agent
         from acp.schema import ClientCapabilities, Implementation, McpServerStdio, TextContentBlock
 
         connection = connect_to_agent(client, process.stdin, process.stdout)
@@ -242,11 +303,42 @@ class AcpModel:
             if initialized.protocol_version != PROTOCOL_VERSION:
                 raise ModelFailure("ACP agent uses an unsupported protocol version")
             servers = [McpServerStdio.model_validate(server) for server in self.mcp_servers]
-            session = await connection.new_session(cwd=str(work_root), mcp_servers=servers)
-            client.start_session(session.session_id, session.field_meta)
+            binding, saved_session, fallback = self._session_record(work_root, stage_scope)
+            session = None
+            if saved_session is not None:
+                if initialized.agent_capabilities is not None and initialized.agent_capabilities.load_session:
+                    # 先绑定 ID 再装载，历史重放不能跨会话或混入当前回答收集器。
+                    client.start_session(saved_session, None)
+                    client.replaying = True
+                    try:
+                        session = await connection.load_session(cwd=str(work_root), session_id=saved_session,
+                                                                mcp_servers=servers)
+                    except RequestError as error:
+                        client.record("session/recovery", outcome="new", reason="load_rejected", code=error.code)
+                        fallback = "load_rejected"
+                    finally:
+                        client.replaying = False
+                    if client.violation:
+                        raise ModelFailure(client.violation)
+                else:
+                    fallback = "unsupported"
+            if session is None:
+                if self.session_dir is not None and fallback != "load_rejected":
+                    client.record("session/recovery", outcome="new", reason=fallback)
+                client.session_id = None
+                session = await connection.new_session(cwd=str(work_root), mcp_servers=servers)
+                session_id = session.session_id
+                event = "session/new"
+            else:
+                session_id = saved_session
+                event = "session/load"
+                client.record("session/recovery", outcome="loaded", session_id=session_id)
+            client.start_session(session_id, session.field_meta)
             # 只记录本次会话的工作目录；上下文交付核验据此绑定读取路径，不记录认证环境。
-            client.record("session/new", session=session.model_dump(mode="json", by_alias=True, exclude_none=True),
+            client.record(event, session={**session.model_dump(mode="json", by_alias=True, exclude_none=True),
+                                         "sessionId": session_id},
                           cwd=str(work_root))
+            self._save_session(binding, session_id)
             if self.model is not None:
                 options = [option for option in session.config_options or [] if option.category == "model"]
                 if len(options) != 1:
@@ -256,7 +348,7 @@ class AcpModel:
                 if self.model not in offered:
                     raise ModelFailure("The selected model was not advertised by the ACP agent")
                 selected = await connection.set_config_option(
-                    config_id=options[0].id, session_id=session.session_id, value=self.model,
+                    config_id=options[0].id, session_id=session_id, value=self.model,
                 )
                 if not any(option.id == options[0].id and option.current_value == self.model
                            for option in selected.config_options):
@@ -270,7 +362,7 @@ class AcpModel:
                 client.after_tool = False
                 client.receiving = True
                 response = await connection.prompt(
-                    session_id=session.session_id, prompt=[TextContentBlock(text=request)],
+                    session_id=session_id, prompt=[TextContentBlock(text=request)],
                 )
                 client.receiving = False
                 client.record("session/prompt", response=response.model_dump(mode="json", by_alias=True, exclude_none=True))
@@ -299,7 +391,7 @@ class AcpModel:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(connection.close(), timeout=1)
 
-    async def _invoke(self, work_root, client, request, errors):
+    async def _invoke(self, work_root, client, request, errors, stage_scope):
         """_invoke() 将适配器及 Agent 放入本次进程组，使超时清理不影响其他开发会话。"""
         process = await asyncio.create_subprocess_exec(
             *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -307,7 +399,7 @@ class AcpModel:
             limit=16 * 1024 * 1024,
         )
         try:
-            text = await asyncio.wait_for(self._exchange(process, work_root, client, request), timeout=self.timeout)
+            text = await asyncio.wait_for(self._exchange(process, work_root, client, request, stage_scope), timeout=self.timeout)
             # ACP 服务可保持长连接；关闭输入后先收取正常退出状态，再回收仍运行的进程。
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(process.wait(), timeout=0.25)
@@ -358,9 +450,9 @@ class AcpModel:
                                        startup_metadata_path=self.startup_metadata_path)
                 if self.cwd is None:
                     with tempfile.TemporaryDirectory(prefix="clarity-acp-") as temporary:
-                        text = asyncio.run(self._invoke(Path(temporary), client, request, errors))
+                        text = asyncio.run(self._invoke(Path(temporary), client, request, errors, stage_dir.parent))
                 else:
-                    text = asyncio.run(self._invoke(self.cwd, client, request, errors))
+                    text = asyncio.run(self._invoke(self.cwd, client, request, errors, stage_dir.parent))
             with (stage_dir / "output.json").open("x", encoding="utf-8") as output:
                 os.chmod(output.name, 0o600)
                 output.write(text)

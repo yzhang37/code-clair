@@ -55,7 +55,8 @@ for line in sys.stdin:
         if mode == "bad_protocol":
             reply(identifier, {"protocolVersion": 99})
         else:
-            reply(identifier, {"protocolVersion": 1, "agentCapabilities": {}})
+            reply(identifier, {"protocolVersion": 1, "agentCapabilities": {
+                "loadSession": mode.startswith("load_") and mode != "load_unsupported"}})
     elif method == "session/new":
         if not mode.startswith("banner_"):
             update("agent_message_chunk", content={"type": "text", "text": "Startup information"})
@@ -68,6 +69,22 @@ for line in sys.stdin:
         if mode != "no_model_option":
             response["configOptions"] = options()
         reply(identifier, response)
+    elif method == "session/load":
+        if mode == "load_crash":
+            sys.exit(7)
+        if mode == "load_rejected":
+            send({"jsonrpc": "2.0", "id": identifier,
+                  "error": {"code": -32602, "message": "Synthetic missing session"}})
+            continue
+        session_id = message["params"]["sessionId"]
+        if mode == "load_foreign":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "foreign-session", "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Historical foreign text"}}}})
+        update("agent_message_chunk", content={"type": "text", "text": "HISTORICAL NOT JSON"})
+        update("tool_call", toolCallId="old-read", title="Historical read", kind="read", status="completed")
+        update("user_message_chunk", content={"type": "text", "text": "Historical user message"})
+        reply(identifier, {"configOptions": options()})
     elif method == "session/set_config_option":
         if mode == "banner_before_prompt":
             update("agent_message_chunk", content={"type": "text", "text": startup})
@@ -138,9 +155,18 @@ for line in sys.stdin:
                    rawOutput={"text": '{"not_the_answer":true}'})
         if mode == "nontext":
             update("agent_message_chunk", content={"type": "resource_link", "uri": "file:///not-provided", "name": "file"})
+        if mode in {"state_updates", "state_updates_no_answer"}:
+            update("plan_update", plan={"type": "markdown", "planId": "fixture-plan", "content": "Working plan"})
+            update("plan_removed", planId="fixture-plan")
+            update("compaction_update", compactionId="fixture-compaction", status="in_progress")
+            update("compaction_summary_chunk", compactionId="fixture-compaction",
+                   content={"type": "text", "text": '{"accepted":true}'})
+            update("compaction_update", compactionId="fixture-compaction", status="completed")
+            update("notice", severity="warning", title="Fixture advisory", description="Not a review answer")
         body = {"duplicate": '{"accepted":true,"accepted":false}', "invalid_final": 'not JSON',
                 "nan": '{"accepted":NaN}', "array": '[]', "schema": '{"accepted":"yes"}',
-                "markdown": '```json\n{"accepted":true}\n```', "empty": '', "banner_only": ''}.get(answer_mode, '{"accepted":true}')
+                "markdown": '```json\n{"accepted":true}\n```', "empty": '', "banner_only": '',
+                "state_updates_no_answer": ''}.get(answer_mode, '{"accepted":true}')
         update("agent_thought_chunk", content={"type": "text", "text": "Transport fixture reasoning"})
         fields = {"messageId": "final"} if mode in {"message_ids", "invalid_final"} else (
                  {"messageId": "progress"} if mode == "same_id" else (
@@ -304,6 +330,98 @@ class AcpModelTests(unittest.TestCase):
         selection = next(message for message in messages if message.get("method") == "session/set_config_option")
         self.assertEqual(selection["params"]["value"], "fixture/selected")
 
+    def persistent_invoke(self, attempt, mode="load_success", *, model=None, instructions=None, session_dir=None):
+        view = self.root / "persistent-view"
+        view.mkdir(exist_ok=True)
+        client = AcpModel([sys.executable, str(self.server), mode, str(self.capture)], model, 3,
+                          cwd=view, allow_tools=True, instructions=instructions,
+                          session_dir=session_dir or self.root / "stage-session")
+        stage = self.root / "rounds" / str(attempt)
+        return client.run("Continue the saved investigation.", SCHEMA, stage), stage
+
+    def test_persistent_session_loads_in_a_new_adapter_process_and_keeps_replay_out_of_answer(self):
+        self.persistent_invoke(1, model="fixture/selected")
+        result, stage = self.persistent_invoke(2, model="fixture/selected")
+        self.assertEqual(result, {"accepted": True})
+        messages = [json.loads(line) for line in self.capture.read_text().splitlines()]
+        self.assertEqual([item["method"] for item in messages], [
+            "initialize", "session/new", "session/set_config_option", "session/prompt",
+            "initialize", "session/load", "session/set_config_option", "session/prompt"])
+        self.assertEqual(next(item for item in messages if item["method"] == "session/load")["params"]["sessionId"],
+                         "transport-fixture")
+        events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(item.get("replayed") is True for item in events), 3)
+        self.assertTrue(any(item["type"] == "session/load" for item in events))
+        self.assertEqual((stage / "output.json").read_text(), '{"accepted":true}')
+        metadata = self.root / "stage-session/session.json"
+        self.assertEqual(metadata.stat().st_mode & 0o777, 0o600)
+
+    def test_persistent_session_falls_back_observably_when_load_is_unsupported_or_rejected(self):
+        for mode, expected in (("load_unsupported", "unsupported"), ("load_rejected", "load_rejected")):
+            with self.subTest(mode=mode):
+                self.persistent_invoke(mode + "-first", mode)
+                result, stage = self.persistent_invoke(mode + "-second", mode)
+                self.assertEqual(result, {"accepted": True})
+                events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+                self.assertTrue(any(item["type"] == "session/recovery" and item.get("reason") == expected
+                                    for item in events))
+                self.assertTrue(any(item["type"] == "session/new" for item in events))
+
+    def test_corrupt_and_changed_session_records_create_new_sessions_without_reusing_other_context(self):
+        self.persistent_invoke(1)
+        metadata = self.root / "stage-session/session.json"
+        metadata.write_text("{broken")
+        _, corrupt = self.persistent_invoke(2)
+        _, changed = self.persistent_invoke(3, instructions="Changed formal stage instructions")
+        for stage, reason in ((corrupt, "invalid_record"), (changed, "binding_changed")):
+            events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+            self.assertTrue(any(item["type"] == "session/recovery" and item.get("reason") == reason
+                                for item in events))
+            self.assertFalse(any(item["type"] == "session/load" for item in events))
+
+    def test_independent_stage_directories_never_load_each_others_session(self):
+        for name in ("reviewer-1", "reviewer-2", "cross", "summary"):
+            self.persistent_invoke(name, session_dir=self.root / name)
+        methods = [json.loads(line).get("method") for line in self.capture.read_text().splitlines()]
+        self.assertEqual(methods.count("session/new"), 4)
+        self.assertNotIn("session/load", methods)
+
+    def test_session_record_precedes_prompt_failure_and_survives_for_recovery(self):
+        view = self.root / "failed-view"
+        view.mkdir()
+        client = AcpModel([sys.executable, str(self.server), "provider_error", str(self.capture)], timeout=3,
+                          cwd=view, allow_tools=True, session_dir=self.root / "failed-session")
+        with self.assertRaises(ModelFailure):
+            client.run("Fixture failure", SCHEMA, self.root / "failed-round")
+        saved = json.loads((self.root / "failed-session/session.json").read_text())
+        self.assertEqual(saved["session_id"], "transport-fixture")
+
+    def test_loading_transport_failure_or_foreign_replay_is_not_silently_replaced_by_a_new_session(self):
+        for mode in ("load_crash", "load_foreign"):
+            with self.subTest(mode=mode):
+                self.persistent_invoke(mode + "-first", mode)
+                with self.assertRaises(ModelFailure):
+                    self.persistent_invoke(mode + "-second", mode)
+                events = [json.loads(line) for line in
+                          (self.root / "rounds" / (mode + "-second") / "events.jsonl").read_text().splitlines()]
+                self.assertFalse(any(item["type"] == "session/new" for item in events))
+
+    def test_reusing_a_session_directory_for_another_stage_cannot_load_its_history(self):
+        self.persistent_invoke(1)
+        client = AcpModel([sys.executable, str(self.server), "load_success", str(self.capture)], timeout=3,
+                          cwd=self.root / "persistent-view", allow_tools=True,
+                          session_dir=self.root / "stage-session")
+        stage = self.root / "different-reviewer/attempt"
+        client.run("Independent stage", SCHEMA, stage)
+        events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(item["type"] == "session/recovery" and item.get("reason") == "binding_changed"
+                            for item in events))
+        self.assertFalse(any(item["type"] == "session/load" for item in events))
+
+    def test_persistent_state_cannot_enable_sessions_for_closed_material_calls(self):
+        with self.assertRaisesRegex(ValueError, "explicit frozen context"):
+            AcpModel([sys.executable], session_dir=self.root / "closed-session")
+
     def test_explicit_model_cannot_be_silently_ignored_or_unavailable(self):
         for mode, model in (("ignore_model", "fixture/selected"), ("no_model_option", "fixture/selected"),
                             ("success", "fixture/not-offered")):
@@ -353,6 +471,30 @@ class AcpModelTests(unittest.TestCase):
         events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
         self.assertTrue(any(event["type"] == "answer/progress" and event["text"] == "Inspecting related code."
                             for event in events))
+
+    def test_sdk_compaction_notice_and_plan_updates_are_recorded_without_becoming_answers(self):
+        result, stage = self.invoke("state_updates", cwd=self.root, allow_tools=True)
+        self.assertEqual(result, {"accepted": True})
+        events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+        updates = {event["update"]["sessionUpdate"]: event for event in events if event["type"] == "session/update"}
+        for kind, category in (("plan_update", "plan"), ("plan_removed", "plan"),
+                               ("compaction_update", "compaction"), ("compaction_summary_chunk", "compaction"),
+                               ("notice", "notice")):
+            self.assertEqual(updates[kind]["category"], category)
+        self.assertEqual(events[-1]["text"], '{"accepted":true}')
+        with self.assertRaisesRegex(ModelFailure, "without a review answer"):
+            self.invoke("state_updates_no_answer", cwd=self.root, allow_tools=True)
+
+    def test_unrecognized_session_update_remains_a_protocol_violation(self):
+        import asyncio
+        from io import StringIO
+
+        client = _ReviewClient(StringIO(), allow_tools=True)
+        client.start_session("fixture", None)
+        client.receiving = True
+        update = SimpleNamespace(model_dump=lambda **kwargs: {"sessionUpdate": "unknown_execute_request"})
+        asyncio.run(client.session_update("fixture", update))
+        self.assertEqual(client.violation, "ACP agent emitted an unsupported review update")
 
     def test_context_does_not_choose_a_json_fragment_or_an_earlier_message(self):
         for mode in ("same_id", "unmarked_progress", "invalid_final", "tool_no_final", "duplicate", "nan", "array", "schema",

@@ -157,6 +157,18 @@ class ModelClient:
             raise ModelFailure("Context-enabled review is available only for Pi and Codex; the stage is incomplete.")
         if reply_feedback is not None and not callable(reply_feedback):
             raise ModelFailure("Reply feedback must be callable or null.")
+        session_dir = None
+        if code_job and "session_dir" in context:
+            context = dict(context)
+            supplied = context.pop("session_dir")
+            if not isinstance(supplied, str) or not Path(supplied).is_absolute():
+                raise ModelFailure("Code-job session directory must be an absolute path")
+            session_dir = Path(supplied)
+            snapshot_root = Path(context["snapshot_root"]).resolve()
+            if session_dir.is_symlink() or session_dir.resolve().is_relative_to(snapshot_root):
+                raise ModelFailure("Code-job session state must be outside the frozen source view")
+            if config.get("agent") != "codex":
+                session_dir = None
         from acp_model import AcpModel
 
         environment = {key: value for key, value in os.environ.items()
@@ -202,10 +214,16 @@ class ModelClient:
                         environment["CLARITY_CONTEXT_PYTHON"] = sys.executable
                         environment["CLARITY_CONTEXT_LOG"] = str(Path(stage_dir).resolve() / "context-access.jsonl")
                 elif config.get("agent") == "codex":
-                    home = root / "codex-home"
-                    home.mkdir(mode=0o700)
+                    # 每个 reviewer/stage 自有 CODEX_HOME，保留原生会话而不继承宿主配置或其他审核员记忆。
+                    # 无持久目录的旧材料仍用临时环境，不能把恢复能力扩成跨材料共享上下文。
+                    if session_dir is not None:
+                        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    home = (session_dir if session_dir is not None else root) / "codex-home"
+                    if home.is_symlink():
+                        raise ModelFailure("Code-job Codex home must be an ordinary private directory")
+                    home.mkdir(mode=0o700, exist_ok=session_dir is not None)
                     source = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "auth.json"
-                    if source.is_file():
+                    if source.is_file() and not os.path.lexists(home / "auth.json"):
                         (home / "auth.json").symlink_to(source.resolve())
                     environment["CODEX_HOME"] = str(home)
                     # agent_bin 常是自动发现后保存的本机路径，不能据此覆盖适配器配套的默认程序。
@@ -234,6 +252,7 @@ class ModelClient:
                                 reply_feedback=reply_feedback,
                                 max_feedback_turns=3 if code_job else 1,
                                 startup_metadata_path=("piAcp", "startupInfo") if config.get("agent") == "pi" else None,
+                                session_dir=session_dir,
                                 max_request_chars=1_048_576 if config.get("agent") == "codex" else None).run(
                                     prompt, schema, stage_dir)
             finally:

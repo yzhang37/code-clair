@@ -264,6 +264,55 @@ class ModelSettingsTests(unittest.TestCase):
                     "prompt", {}, Path("stage/attempt"), code_job=True)
             adapter.assert_not_called()
 
+    def test_only_codex_code_jobs_keep_private_stage_home_and_strip_session_metadata_from_source_context(self):
+        with tempfile.TemporaryDirectory(prefix="clarity-persistent-model-") as temporary:
+            root = Path(temporary)
+            view = root / "snapshot"
+            view.mkdir()
+            session = root / "sessions/reviewer-1"
+            owner = root / "owner-config"
+            owner.mkdir()
+            (owner / "config.toml").write_text("OWNER_CONFIG_MUST_NOT_BE_IMPORTED")
+            (owner / "auth.json").write_text("SYNTHETIC_AUTH")
+            context = {"snapshot_root": str(view), "current_files": {}, "baseline_changed_files": {},
+                       "target_paths": [], "follow_context": True, "session_dir": str(session)}
+            homes = []
+            with patch.dict(os.environ, {"CODEX_HOME": str(owner)}, clear=True), \
+                    patch("review_context.prepare_snapshot_context", return_value=view) as prepare, \
+                    patch("review_context.ContextStore"), patch("acp_model.AcpModel") as adapter:
+                adapter.return_value.run.return_value = {"accepted": True}
+                for index in (1, 2):
+                    ModelClient({"agent": "codex", "agent_command": ["adapter"]}).run(
+                        "Continue", {}, root / "rounds" / str(index), context=context, code_job=True)
+                    options = adapter.call_args.kwargs
+                    self.assertEqual(options["session_dir"], session)
+                    home = Path(options["environment"]["CODEX_HOME"])
+                    homes.append(home)
+                    self.assertEqual(home, session / "codex-home")
+                    self.assertTrue((home / "auth.json").is_symlink())
+                    self.assertFalse((home / "config.toml").exists())
+                    self.assertNotIn("session_dir", prepare.call_args.args[0])
+                self.assertEqual(homes[0], homes[1])
+                self.assertTrue(homes[0].is_dir())
+                ModelClient({"agent": "pi", "agent_command": ["adapter"]}).run(
+                    "Continue", {}, root / "pi-round", context=context, code_job=True)
+                self.assertIsNone(adapter.call_args.kwargs["session_dir"])
+                self.assertNotIn("CODEX_HOME", adapter.call_args.kwargs["environment"])
+            self.assertEqual((owner / "config.toml").read_text(), "OWNER_CONFIG_MUST_NOT_BE_IMPORTED")
+            self.assertEqual(context["session_dir"], str(session))
+
+    def test_persistent_session_state_cannot_be_created_inside_frozen_sources_or_a_relative_directory(self):
+        with tempfile.TemporaryDirectory(prefix="clarity-invalid-session-") as temporary:
+            view = Path(temporary) / "snapshot"
+            view.mkdir()
+            for supplied in ("relative/session", str(view / "session")):
+                with self.subTest(supplied=supplied), patch("acp_model.AcpModel") as adapter:
+                    with self.assertRaises(ModelFailure):
+                        ModelClient({"agent": "codex", "agent_command": ["adapter"]}).run(
+                            "Continue", {}, Path(temporary) / "attempt", context={
+                                "snapshot_root": str(view), "session_dir": supplied}, code_job=True)
+                    adapter.assert_not_called()
+
     def test_closed_feedback_keeps_material_isolation_for_every_agent(self):
         feedback = lambda text: "Correct the response format."
         for agent in ("pi", "codex", "custom"):
