@@ -141,16 +141,18 @@ class ModelClient:
         """__init__() 保存审核已冻结的配置，不在每个阶段重新选择另一个模型或 Agent。"""
         self.config = dict(config)
 
-    def run(self, prompt, schema, stage_dir, *, context=None, reply_feedback=None):
+    def run(self, prompt, schema, stage_dir, *, context=None, reply_feedback=None, code_job=False):
         """run() 按本阶段材料准备原生 Agent 环境，通信和回答核验仍交给同一个 ACP 客户端。
 
-        没有 context 的材料检查保持封闭输入；代码阶段把调用方已冻结的内容投影成只读视图。
-        Pi 使用受路径守卫约束的原生读取工具，Codex 使用只读 MCP 工具；其他 Agent 保持封闭输入。
+        没有 context 的材料检查保持封闭输入；旧代码入口仍投影已冻结的文本。
+        code_job 复用持久 Git 视图，Pi/Codex 均按需自主读取，避免逐阶段复制整仓。
         独立会话及自动项目指令的隔离保持；启动配置不改变正式规则、GOLD 或完成标准。
-        调用方可要求一次同会话补读或重交格式，共用原超时，避免仅因回包不合格重启整个审核。
+        旧入口最多一次同会话反馈；代码任务最多三次格式或原文纠正，保留全部回包且不重启审核。
         封闭材料阶段的反馈只允许重交结果，不授予上下文工具或额外资料访问。
         """
         config = self.config
+        if type(code_job) is not bool or (code_job and context is None):
+            raise ModelFailure("A code job requires an explicit frozen snapshot context.")
         if context is not None and config.get("agent") not in {"pi", "codex"}:
             raise ModelFailure("Context-enabled review is available only for Pi and Codex; the stage is incomplete.")
         if reply_feedback is not None and not callable(reply_feedback):
@@ -164,17 +166,28 @@ class ModelClient:
         with tempfile.TemporaryDirectory(prefix="clarity-agent-") as temporary:
             root = Path(temporary)
             view = None
+            owned_view = False
             instructions = _INSTRUCTIONS
             servers = None
             try:
                 if context is not None:
-                    from model_common import _CONTEXT_INSTRUCTIONS
-                    from review_context import materialize_context
+                    if code_job:
+                        from model_common import _CODE_JOB_INSTRUCTIONS
+                        from review_context import ContextStore, prepare_snapshot_context
 
-                    view = root / "view"
-                    view.mkdir()
-                    materialize_context(context, view)
-                    instructions = _CONTEXT_INSTRUCTIONS
+                        view = prepare_snapshot_context(context)
+                        ContextStore(view, Path(stage_dir).resolve() / "context-access.jsonl")
+                        instructions = _CODE_JOB_INSTRUCTIONS
+                        environment["CLARITY_CODE_JOB"] = "1"
+                    else:
+                        from model_common import _CONTEXT_INSTRUCTIONS
+                        from review_context import materialize_context
+
+                        view = root / "view"
+                        view.mkdir()
+                        owned_view = True
+                        materialize_context(context, view)
+                        instructions = _CONTEXT_INSTRUCTIONS
                     environment["CLARITY_CONTEXT_ROOT"] = str(view)
                     if config.get("agent") == "codex":
                         servers = [{"name": "clarity", "command": sys.executable,
@@ -213,15 +226,18 @@ class ModelClient:
                     environment["INITIAL_AGENT_MODE"] = "read-only"
                 # 已核对的 Codex 入口按一次请求的字符总量限制；不把该数值套到其他 Agent 或 token 窗口。
                 # Pi 适配器声明的启动通知独立分类，避免闭合材料回合把它串入答案；其他文字仍须严格核验。
-                return AcpModel(config["agent_command"], config.get("model"), config.get("timeout", 300),
+                # 前台等待由任务进程负责；固定版本的后台调用不继承旧材料的整阶段硬截止。
+                timeout = None if code_job else config.get("timeout", 300)
+                return AcpModel(config["agent_command"], config.get("model"), timeout,
                                 environment=environment, cwd=view, mcp_servers=servers,
                                 allow_tools=view is not None, instructions=instructions,
                                 reply_feedback=reply_feedback,
+                                max_feedback_turns=3 if code_job else 1,
                                 startup_metadata_path=("piAcp", "startupInfo") if config.get("agent") == "pi" else None,
                                 max_request_chars=1_048_576 if config.get("agent") == "codex" else None).run(
                                     prompt, schema, stage_dir)
             finally:
-                if view is not None:
+                if owned_view:
                     _restore_view_permissions(view)
 
 

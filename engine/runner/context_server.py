@@ -25,7 +25,9 @@ def create_server(root, log_path=None):
         instructions=("Read-only access to the explicitly frozen review snapshot. "
                       "Use original repository-relative paths and an explicit current or baseline version. "
                       "The current version contains the selected review snapshot; baseline contains only "
-                      "changed or deleted old files. Unchanged baseline files are identical to current. "
+                      "changed or deleted old files. Only change=unchanged lets current represent baseline; "
+                      "change=added has no old version, and absence from baseline alone does not prove equality. "
+                      "Investigate the evidence needed for the task; inventory is not a mandatory reading order. "
                       "list_files pages enumerate files, not file contents. Follow next_offset or the "
                       "read_file next cursor until the necessary original text has been obtained. "
                       "context.json is service metadata, not an extra project file. Tool output supplies "
@@ -38,7 +40,8 @@ def create_server(root, log_path=None):
         annotations=readonly,
         structured_output=True,
         description=("List one bounded page of original repository-relative file paths in the frozen "
-                     "current or baseline version. Returns identity, original mode, total lines and bytes, "
+                     "current or baseline version. Returns identity, original mode, total lines and bytes "
+                     "(a null line count has not yet been computed), "
                      "but no source body. Continue with next_offset until null; never assume one page "
                      "is the whole snapshot. prefix filters original paths, not current/ or baseline/ view paths."),
     )

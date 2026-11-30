@@ -163,18 +163,19 @@ async def _stop_process(process):
 class AcpModel:
     """AcpModel 在新会话中通过通用 ACP 协议交换审核材料，不解析各家 CLI 输出。"""
 
-    def __init__(self, command: list[str], model: str | None = None, timeout: float = 300,
+    def __init__(self, command: list[str], model: str | None = None, timeout: float | None = 300,
                  *, environment: dict[str, str] | None = None, cwd: Path | None = None,
                  mcp_servers: list[dict] | None = None, allow_tools: bool = False,
                  instructions: str | None = None, max_request_chars: int | None = None,
                  startup_metadata_path: tuple[str, ...] | None = None,
-                 reply_feedback: Callable[[str], str | None] | None = None):
+                 reply_feedback: Callable[[str], str | None] | None = None,
+                 max_feedback_turns: int = 1):
         """__init__() 保存已选择的 Agent 启动方式，供应商认证和原生协议由现成适配器负责。"""
         if (not isinstance(command, list) or not command
                 or any(not isinstance(item, str) or not item or "\0" in item for item in command)):
             raise ValueError("ACP command must be a nonempty list of arguments")
-        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("timeout must be a positive finite number")
+        if timeout is not None and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a positive finite number or null")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must be a nonempty string or null")
         if not isinstance(allow_tools, bool):
@@ -197,6 +198,8 @@ class AcpModel:
             raise ValueError("startup_metadata_path must be a nonempty tuple of metadata field names or null")
         if reply_feedback is not None and not callable(reply_feedback):
             raise ValueError("reply_feedback must be callable or null")
+        if type(max_feedback_turns) is not int or max_feedback_turns < 0:
+            raise ValueError("max_feedback_turns must be a nonnegative integer")
         self.command = list(command)
         self.model = model
         self.timeout = timeout
@@ -209,6 +212,7 @@ class AcpModel:
         self.max_request_chars = max_request_chars
         self.startup_metadata_path = startup_metadata_path
         self.reply_feedback = reply_feedback
+        self.max_feedback_turns = max_feedback_turns
 
     def _check_request_chars(self, request):
         """_check_request_chars() 对完整待发文本应用启动层已核实的字符上限，超限时不截断审核证据。"""
@@ -221,9 +225,9 @@ class AcpModel:
 
         模型仅在明确选择时覆盖；选择使用 Agent 公布的配置项，不把某一家模型名写入协议层。
         SDK 负责 ACP 帧和消息类型，本文本、完成状态及后续结果校验决定能否收取回答。
-        调用方可把首轮非空正文的格式或交付缺口反馈一次；两轮共用原生会话和外层总超时。
+        反馈次数由调用方显式限定，默认一次；各轮共用原生会话和可选外层总超时。
         反馈不会授予工具权限，封闭材料核对可重交回答而不必开放额外资料或重启审核。
-        第二轮正文仍交由原有 JSON、结构及调用方交付校验决定结果，不把反馈发出当成缺口已补齐。
+        最后正文仍交由原有 JSON、结构及调用方核验决定结果，不把反馈发出当成缺口已补齐。
         """
         from acp import PROTOCOL_VERSION, connect_to_agent
         from acp.schema import ClientCapabilities, Implementation, McpServerStdio, TextContentBlock
@@ -258,7 +262,8 @@ class AcpModel:
                            for option in selected.config_options):
                     raise ModelFailure("ACP agent did not confirm the selected model")
                 client.record("session/model", model=self.model)
-            for turn in range(2 if self.reply_feedback is not None else 1):
+            turns = 1 + self.max_feedback_turns if self.reply_feedback is not None else 1
+            for turn in range(turns):
                 # 只重置本轮正文；会话、已消费的启动通知与违规事实不能因反馈而重新开始。
                 client.parts = []
                 client.message_id = None
@@ -278,7 +283,7 @@ class AcpModel:
                 if process.returncode not in (None, 0):
                     raise ModelFailure("ACP agent exited unsuccessfully")
                 text = "".join(client.parts)
-                if turn == 0 and self.reply_feedback is not None:
+                if self.reply_feedback is not None and turn < self.max_feedback_turns:
                     feedback = self.reply_feedback(text)
                     if feedback is not None and not isinstance(feedback, str):
                         raise ModelFailure("ACP reply feedback must be text or null")

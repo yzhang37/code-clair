@@ -17,6 +17,7 @@ REVIEW_TARGETS = (
     "review", "review-staged", "review-install", "review-rules",
     "review-rules-quality", "review-fixtures-quality", "review-engine",
     "review-respond", "review-engine-respond",
+    "review-status", "review-resume", "review-pause",
 )
 BEGIN_MARKER = b"# Clarity sidecar begin"
 END_MARKER = b"# Clarity sidecar end"
@@ -26,19 +27,32 @@ LEGACY_INCLUDE_BLOCK = BEGIN_MARKER + b"\ninclude .clarity/Makefile\n" + END_MAR
 
 
 def rendered_sidecar_makefile() -> bytes:
-    """rendered_sidecar_makefile() 生成从宿主根目录运行的九个审核目标。
+    """rendered_sidecar_makefile() 保留九个审核目标并提供已有任务的查询和续作入口。
 
     路径固定为宿主中的 .clarity，不把原厂源目录绑定到其他项目。
-    回应先由 Make 按字面读取，再通过环境变量交给 Python，避免把人的原话当命令展开。
+    回应与审核选项先由 Make 按字面读取，再通过环境变量交给 Python，避免执行其中的路径或原话。
     """
-    return """.PHONY: review review-staged review-install review-rules review-rules-quality review-fixtures-quality review-engine review-respond review-engine-respond
+    return """.PHONY: review review-staged review-install review-rules review-rules-quality review-fixtures-quality review-engine review-respond review-engine-respond review-status review-resume review-pause
 
 # 日常代码审核只应用正式 rules，材料维护不是前置条件。
+# REVIEW_ARGS 是按 shell 引号分词的选项文本，由 Python 读取；Make 和 shell 不执行其正文。
+unexport REVIEW_ARGS
+review review-staged review-status review-resume review-pause: export CLARITY_REVIEW_ARGS := $(value REVIEW_ARGS)
+
 review:
-	@python3 .clarity/engine/runner/review.py review --target HEAD
+	@python3 .clarity/engine/runner/review.py review --target working
 
 review-staged:
 	@python3 .clarity/engine/runner/review.py review --target index
+
+review-status:
+	@python3 .clarity/engine/runner/review.py status
+
+review-resume:
+	@python3 .clarity/engine/runner/review.py resume
+
+review-pause:
+	@python3 .clarity/engine/runner/review.py pause
 
 # 规则维护分别核对固定答案与编写质量，不产生代码审核结论。
 review-rules:

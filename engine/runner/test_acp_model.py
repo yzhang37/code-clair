@@ -75,6 +75,8 @@ for line in sys.stdin:
             model = message["params"]["value"]
         reply(identifier, {"configOptions": options()})
     elif method == "session/prompt":
+        if mode == "slow_success":
+            time.sleep(0.3)
         if mode.startswith("banner_") and mode not in {"banner_before_response", "banner_before_prompt",
                                                         "banner_suffix"}:
             if mode == "banner_prefix":
@@ -232,6 +234,10 @@ for line in sys.stdin:
                 "sessionId": "another-session", "update": {"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "{}"}}}})
         body = '{"accepted":false}' if turn == 1 else '{"accepted":true}'
+        if mode == "schema_sequence":
+            body = '{"accepted":"yes"}' if turn == 1 else '{}' if turn == 2 else '{"accepted":true}'
+        if mode == "schema_forever":
+            body = '{"accepted":"yes"}'
         if mode == "empty":
             body = ""
         if (mode == "fenced_first" and turn == 1) or (mode == "fenced_final" and turn == 2):
@@ -459,6 +465,59 @@ class AcpModelTests(unittest.TestCase):
                     callback.assert_called_once_with('{"accepted":false}')
         self.assertEqual(len(self.captured_prompts()), 4)
 
+    def test_bounded_feedback_corrects_two_different_schema_errors_in_one_session(self):
+        import jsonschema
+        observed = []
+
+        def feedback(text):
+            value = json.loads(text)
+            observed.append(value)
+            try:
+                jsonschema.validate(value, SCHEMA)
+            except jsonschema.ValidationError as error:
+                return "Correct only the response schema: " + error.message
+            return None
+
+        result, stage = self.invoke_feedback("schema_sequence", callback=feedback, max_feedback_turns=3)
+        self.assertEqual(result, {"accepted": True})
+        self.assertEqual(observed, [{"accepted": "yes"}, {}, {"accepted": True}])
+        prompts = self.captured_prompts()
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual({item["params"]["sessionId"] for item in prompts}, {"feedback-session"})
+        requests = [json.loads(line) for line in self.capture.read_text().splitlines()]
+        self.assertEqual(sum(item.get("method") == "initialize" for item in requests), 1)
+        self.assertEqual(sum(item.get("method") == "session/new" for item in requests), 1)
+        events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([item["text"] for item in events if item["type"] == "answer/provisional"],
+                         ['{"accepted":"yes"}', '{}'])
+        self.assertEqual(sum(item["type"] == "answer/feedback" for item in events), 2)
+        self.assertEqual(sum(item["type"] == "adapter/startup" for item in events), 1)
+        self.assertEqual(events[-1]["type"], "answer/final")
+
+    def test_default_closed_feedback_still_stops_after_one_correction(self):
+        callback = Mock(return_value="Correct the schema without changing the judgment.")
+        with self.assertRaises(ModelFailure):
+            self.invoke_feedback("schema_sequence", callback=callback, closed=True)
+        self.assertEqual(len(self.captured_prompts()), 2)
+        callback.assert_called_once_with('{"accepted":"yes"}')
+
+    def test_configured_feedback_bound_keeps_the_fourth_invalid_reply_and_stops(self):
+        callback = Mock(return_value="Correct the response schema only.")
+        with self.assertRaises(ModelFailure):
+            self.invoke_feedback("schema_forever", callback=callback, max_feedback_turns=3)
+        self.assertEqual(len(self.captured_prompts()), 4)
+        self.assertEqual(callback.call_count, 3)
+        stage = self.root / "schema_forever/attempt"
+        self.assertEqual((stage / "output.json").read_text(), '{"accepted":"yes"}')
+        events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(item["type"] == "answer/provisional" for item in events), 3)
+        self.assertEqual(sum(item["type"] == "answer/feedback" for item in events), 3)
+
+    def test_feedback_bound_rejects_invalid_counts_before_starting_an_agent(self):
+        for value in (-1, True, 1.0, "3", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "nonnegative integer"):
+                AcpModel(["adapter"], max_feedback_turns=value)
+
     def test_feedback_may_correct_first_raw_format_but_final_format_stays_strict(self):
         callback = Mock(return_value="Return only the original schema JSON object.")
         result, _ = self.invoke_feedback("fenced_first", callback=callback)
@@ -616,6 +675,13 @@ class AcpModelTests(unittest.TestCase):
             time.sleep(0.02)
         else:
             self.fail("Timed-out agent left its child running")
+
+    def test_explicit_no_deadline_waits_for_the_same_adapter_result(self):
+        started = time.monotonic()
+        result, stage = self.invoke("slow_success", timeout=None)
+        self.assertEqual(result, {"accepted": True})
+        self.assertGreater(time.monotonic() - started, 0.25)
+        self.assertEqual(json.loads((stage / "output.json").read_text()), result)
 
     def test_existing_artifacts_are_preserved_without_starting_agent(self):
         stage = self.root / "occupied" / "attempt"

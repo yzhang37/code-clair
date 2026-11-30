@@ -2,17 +2,19 @@
 
 import contextlib
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import shutil
 import tempfile
 import unittest
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from review_context import materialize_context
+from review_context import materialize_context, prepare_snapshot_context
 
 
 def frozen(text, oid="frozen-id", mode="100644"):
@@ -85,6 +87,38 @@ class ContextServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(reply.structuredContent, dict)
         self.assertEqual(reply.structuredContent, json.loads(reply.content[0].text))
         return reply.structuredContent
+
+    async def test_snapshot_context_mcp_is_lazy_scope_bound_and_survives_binary_items(self):
+        self.restore_permissions()
+        shutil.rmtree(self.view)
+        self.view.mkdir()
+        files = {}
+        for path, raw in {"selected.py": b"OUTSIDE_FRAGMENT\nneedle\nOUTSIDE_FRAGMENT\n",
+                          "related.py": b"OUTSIDE_RELATED\n", "binary.bin": b"\0\xff"}.items():
+            target = self.view / "current" / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            files[path] = {"oid": hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
+                           "mode": "100644", "size": len(raw), "readable": True}
+        prepare_snapshot_context({"snapshot_root": str(self.view), "current_files": files,
+                                  "target_paths": ["selected.py", "binary.bin"], "follow_context": False,
+                                  "line_ranges": {"selected.py": [[2, 2]]}})
+        async with self.connected_session():
+            inventory = await self.call("list_files")
+            self.assertEqual(inventory["total"], 2)
+            self.assertTrue(all(item["lines"] is None for item in inventory["files"]))
+            read = await self.call("read_file", path="selected.py", start_line=2)
+            self.assertEqual(read["text"], "needle\n")
+            self.assertIsNone(read["next"])
+            self.assertEqual((await self.call("search", query="OUTSIDE"))["total"], 0)
+            binary = await self.call("read_file", path="binary.bin")
+            self.assertEqual(binary["reason"], "binary_or_non_utf8")
+            self.assertFalse(binary["readable"])
+            found = await self.call("search", query="needle")
+            self.assertEqual(found["matches"][0]["path"], "selected.py")
+            for path in ("related.py", "../outside", "current/selected.py"):
+                reply = await self.session.call_tool("read_file", {"path": path})
+                self.assertTrue(reply.isError)
 
     @with_session
     async def test_only_three_readonly_tools_are_discoverable(self):

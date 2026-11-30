@@ -1299,13 +1299,26 @@ def main():
     parser = argparse.ArgumentParser(description=tr('Code review, material-quality checks, and engine maintenance'))
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("review", "hook", "respond", "check-rules", "check-rules-quality", "check-fixtures-quality",
-                    "maintain", "maintain-respond"):
+                    "maintain", "maintain-respond", "status", "resume", "pause", "_work"):
         child = sub.add_parser(command)
         child.add_argument("--repo", default=".")
         child.add_argument("--config")
         if command == "review":
-            child.add_argument("--target", default="index")
+            child.add_argument("--target", default="working")
             child.add_argument("--baseline", default=None)
+            child.add_argument("--scope", choices=["all", "changes"], default="all")
+            child.add_argument("--include", action="append", default=[])
+            child.add_argument("--exclude", action="append", default=[])
+            child.add_argument("--line-range", action="append", default=[])
+            child.add_argument("--no-follow-context", action="store_true")
+            child.add_argument("--merge-target")
+            child.add_argument("--agent", choices=["pi", "codex"])
+            child.add_argument("--wait", type=float, default=30)
+            child.add_argument("--json", action="store_true")
+        elif command in {"status", "resume", "pause", "_work"}:
+            child.add_argument("--task")
+            child.add_argument("--wait", type=float, default=30)
+            child.add_argument("--json", action="store_true")
         elif command == "hook":
             child.add_argument("event", choices=["pre-commit"])
         elif command in {"respond", "maintain-respond"}:
@@ -1315,7 +1328,8 @@ def main():
             if command == "maintain-respond":
                 child.add_argument("--stage", choices=["rules-quality", "fixtures-quality", "rules-regression"],
                                    help=tr('Respond to one maintenance stage; default is current_stage from the latest report.'))
-    args = parser.parse_args()
+    import shlex
+    args = parser.parse_args([*sys.argv[1:], *shlex.split(os.environ.get("CLARITY_REVIEW_ARGS", ""))])
     repo = Path(args.repo).resolve()
     if args.command in {"check-rules", "check-rules-quality", "check-fixtures-quality", "maintain", "maintain-respond"}:
         try:
@@ -1347,6 +1361,97 @@ def main():
         print("Review target could not be inspected: " + str(error), file=sys.stderr)
         return 2
     state.mkdir(parents=True, exist_ok=True)
+    direct_hook = args.command == "hook"
+    if args.command == "respond":
+        from review_tasks import identity as task_identity, respond as respond_task
+        if (state / ("latest-task-" + task_identity(str(repo.resolve()))[:16] + ".json")).exists():
+            try:
+                with run_lock(state):
+                    return respond_task(repo, state, response_text(args))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print("Code-review response was not saved: " + str(error), file=sys.stderr)
+                return 2
+    if args.command == "hook":
+        config_path = Path(args.config) if args.config else state / "config.json"
+        if not config_path.exists() and not (repo / ".clarity").is_dir():
+            return 0
+        try:
+            installed = json.loads(config_path.read_text())
+            if not isinstance(installed, dict):
+                raise ValueError("Review configuration must be a JSON object.")
+        except (OSError, ValueError) as error:
+            if not (repo / ".clarity").is_dir():
+                return 0
+            print("Commit review configuration could not be read: " + str(error), file=sys.stderr)
+            return 2
+        installed_project = installed.get("sidecar_project")
+        if installed_project and not (Path(installed_project) / ".clarity/engine/runner/review.py").is_file():
+            return 0
+        if (not installed_project and not (repo / ".clarity").is_dir()
+                and any(path.startswith(".clarity/current") for path in
+                        installed.get("basis_selections", installed.get("basis", [])))):
+            return 0
+        args.command = "review"
+        for name, value in {"target": "index", "baseline": None, "scope": "changes", "include": [],
+                            "exclude": [], "line_range": [], "no_follow_context": False,
+                            "merge_target": None, "agent": None, "wait": 600, "json": False}.items():
+            setattr(args, name, value)
+    if args.command in {"review", "status", "resume", "pause", "_work"}:
+        try:
+            from review_tasks import start, command
+            if args.wait < 0 or args.wait != args.wait or args.wait == float("inf"):
+                raise ValueError("Frontend wait must be a finite nonnegative number.")
+            if args.command != "review":
+                if args.command in {"resume", "_work"}:
+                    from acp_runtime import ensure_runtime
+                    ensure_runtime()
+                return command(repo, state, args)
+            if (not has_git and args.target == "working" and not args.baseline and not args.merge_target
+                    and not args.include and not args.exclude and not args.line_range):
+                from make_integration import INCLUDE_BLOCK, LEGACY_INCLUDE_BLOCK
+                from review_tasks import empty_directory
+                entries = [path for path in repo.iterdir() if path.name not in {".clarity", ".git"}]
+                if all(path.name in {"Makefile", "makefile", "GNUmakefile"} and not path.is_symlink()
+                       and path.is_file() and path.read_bytes() in {INCLUDE_BLOCK, LEGACY_INCLUDE_BLOCK}
+                       for path in entries):
+                    return empty_directory(repo, state, as_json=args.json)
+                try:
+                    # 仅以小文本探测无源码情形；超出探测容量立即进入正常任务，不构成审核容量上限。
+                    probe = read_snapshot(repo, max_bytes=8192)
+                except (ImportError, ValueError, UnicodeError):
+                    probe = None
+                if probe is not None and not probe["files"]:
+                    return empty_directory(repo, state, as_json=args.json, inputs=probe)
+            from acp_runtime import ensure_runtime
+            ensure_runtime()
+            if not args.config:
+                with run_lock(state):
+                    prepare_review(repo, project)
+            config_path = Path(args.config) if args.config else state / "config.json"
+            config = json.loads(config_path.read_text())
+            if config.get("agent") == "custom" and not args.agent:
+                if (args.include or args.exclude or args.line_range or args.no_follow_context
+                        or args.merge_target or args.scope != "all"):
+                    raise ValueError("Scoped native code tasks currently require Pi or Codex.")
+                # 保留自定义 ACP 的封闭材料协议；本轮原生上下文改动只面向 Pi 与 Codex。
+                baseline = args.baseline or ("HEAD" if git(repo, "rev-parse", "--verify", "HEAD", optional=True) else "empty")
+                if args.target == "working":
+                    print("Custom ACP uses the legacy committed-HEAD review; native working-copy tasks require Pi or Codex.")
+                return review(repo, "HEAD" if args.target == "working" else args.target, baseline, config, state, config_path)
+            status = start(repo, state, config, args)
+            if direct_hook:
+                from review_tasks import select_task, load
+                actual = load(select_task(repo, state) / "result.json")["status"]
+                return 0 if actual == "clear" else status or 2
+            return status
+        except (Incomplete, ModelFailure, InstallError, OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            if args.json:
+                print(json.dumps({"status": "interrupted", "summary": str(error), "started": False,
+                                  "task": None, "snapshot_id": None}, ensure_ascii=False))
+            else:
+                print("Review task could not be started: " + str(error), file=sys.stderr)
+                print("CLARITY_STATUS=interrupted")
+            return 2
     try:
         directory_input = None
         if args.command == "review" and args.target == "HEAD":
@@ -1434,4 +1539,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["review"] = sys.modules[__name__]
     sys.exit(main())

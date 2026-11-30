@@ -1,0 +1,320 @@
+"""固定审核任务的状态、范围及核验测试，不调用付费模型。"""
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import review_tasks as tasks
+from review_snapshot import freeze_snapshot
+
+
+class FakeReviewer:
+    def __init__(self, *, partial=False, issue=None, advisory=None, fail=False):
+        self.partial, self.issue, self.advisory, self.fail = partial, issue, advisory, fail
+        self.calls = 0
+
+    def run(self, prompt, schema, stage_dir, **kwargs):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("Synthetic adapter disconnected")
+        packet = json.loads(prompt.rsplit("\n", 1)[1])
+        paths = packet["remaining_targets"][:1] if self.partial else packet["remaining_targets"]
+        findings = [item for item in (self.issue, self.advisory) if item]
+        findings.extend(item for item in packet["saved_stage_progress"]["findings"] if item not in findings)
+        findings.extend(item for review in packet["prior_stage_reviews"] for item in review["findings"] if item not in findings)
+        findings = list({item["id"]: item for item in findings}.values())
+        return {"snapshot_id": packet["snapshot_id"], "status": "partial" if self.partial and len(packet["remaining_targets"]) > len(paths) else "issues" if findings else "clear",
+            "covered_paths": paths, "findings": findings, "resolved": [], "unresolved_ids": [],
+            "current_category": "logic" if findings else "", "summary": "Checked selected behavior and counterevidence.",
+            "incomplete_reason": "", "assessments": [{"path": path,
+                "status": "issues" if any(f["path"] == path for f in findings) else "clear",
+                "reason": "Checked the selected implementation under the adopted rules."} for path in paths]}
+
+
+class TaskTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.state = self.root / "state"
+        for name in ("a.py", "b.py", "outside.py"):
+            (self.repo / name).write_text("value = 1\n")
+        self.snapshot = freeze_snapshot(self.repo, self.state, includes=["a.py", "b.py"])
+        self.directory = self.state / "tasks" / "test"
+        rule = "Avoid invalid values."
+        self.request = {"snapshot_id": "test", "tree": self.snapshot.tree,
+            "baseline_tree": None, "snapshot_root": str(self.snapshot.root),
+            "repository": {"worktree_root": str(self.repo)},
+            "rules": {"rules.md": {"text": rule}}, "responses": [], "config": {"reviewers": 2}}
+        tasks.save(self.directory / "request.json", self.request)
+        tasks.result_record(self.directory, self.request, "paused", "Ready")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def issue(self, path="a.py"):
+        return {"id": "invalid-value", "category": "logic", "title": "Invalid value", "path": path,
+            "question": "Is the value valid?", "reason": "The selected value violates the explicit rule.",
+            "code_quote": "value = 1", "rule_path": "rules.md", "rule_quote": "Avoid invalid values.",
+            "origin_reason": "No reliable historical evidence.", "counterevidence": "Checked alternative interpretation.",
+            "line": 1, "rule_line": 1, "baseline_line": 0, "origin": "uncertain"}
+
+    def test_partial_replies_finish_all_stages_and_keep_checkpoints(self):
+        clients = []
+        def factory(config):
+            client = FakeReviewer(partial=True)
+            clients.append(client)
+            return client
+        result = tasks.execute(self.directory, factory)
+        self.assertEqual(result["status"], "clear")
+        self.assertEqual(len(result["assessments"]), 2)
+        self.assertEqual([c.calls for c in clients], [2, 2, 2, 2])
+        again = tasks.execute(self.directory, factory)
+        self.assertEqual(again["status"], "clear")
+        self.assertEqual([c.calls for c in clients[4:]], [0, 0, 0, 0])
+
+    def test_outside_association_reports_without_blocking(self):
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(advisory=self.issue("outside.py")))
+        self.assertEqual(result["status"], "clear")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["advisories"][0]["path"], "outside.py")
+
+    def test_target_findings_complete_as_issues(self):
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(issue=self.issue()))
+        self.assertEqual(result["status"], "issues")
+        self.assertTrue(result["findings"])
+        self.assertTrue(all(item["path"] == "a.py" for item in result["findings"]))
+
+    def test_live_work_changes_do_not_invalidate_fixed_review(self):
+        (self.repo / "a.py").write_text("value = 200\n")
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(issue=self.issue()))
+        self.assertEqual(result["status"], "issues")
+        self.assertEqual(self.snapshot.read("a.py")["text"], "value = 1\n")
+
+    def test_real_fault_is_interrupted_and_resume_reuses_checkpoint(self):
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(fail=True))
+        self.assertEqual(result["status"], "interrupted")
+        self.assertIn("disconnected", result["summary"])
+        result = tasks.execute(self.directory, lambda config: FakeReviewer())
+        self.assertEqual(result["status"], "clear")
+
+    def test_pause_stops_at_checkpoint_and_resume_keeps_same_tree(self):
+        (self.directory / "pause.request").touch()
+        result = tasks.execute(self.directory, lambda config: FakeReviewer())
+        self.assertEqual(result["status"], "paused")
+        (self.directory / "pause.request").unlink()
+        result = tasks.execute(self.directory, lambda config: FakeReviewer())
+        self.assertEqual(result["tree"], self.snapshot.tree)
+        self.assertEqual(result["status"], "clear")
+
+    def test_forged_quote_is_not_accepted(self):
+        issue = self.issue()
+        issue["code_quote"] = "forged source"
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(issue=issue))
+        self.assertEqual(result["status"], "interrupted")
+        self.assertIn("a.py", result["summary"])
+
+    def test_readable_source_cannot_be_silently_skipped(self):
+        packet = FakeReviewer().run(tasks.make_prompt(self.request, self.snapshot, "reviewer", ["a.py"], [],
+            {"findings": []}), {}, self.directory)
+        packet["assessments"][0]["status"] = "not_reviewable"
+        with self.assertRaisesRegex(Exception, "semantic assessment"):
+            tasks.validate_reply(packet, self.request, self.snapshot, tasks.LazySources(self.snapshot))
+
+    def test_wrong_version_is_not_accepted(self):
+        packet = FakeReviewer().run(tasks.make_prompt(self.request, self.snapshot, "reviewer", ["a.py"], [],
+            {"findings": []}), {}, self.directory)
+        packet["snapshot_id"] = "different-version"
+        with self.assertRaises(Exception):
+            tasks.validate_reply(packet, self.request, self.snapshot, tasks.LazySources(self.snapshot))
+
+    def test_line_scope_does_not_promote_outside_line_finding(self):
+        self.snapshot.line_ranges = {"a.py": [[2, 2]]}
+        self.assertFalse(tasks.in_scope(self.snapshot, self.issue()))
+
+    def test_empty_scope_is_not_an_approval(self):
+        self.snapshot.target_paths = []
+        self.snapshot.save()
+        result = tasks.execute(self.directory, lambda config: FakeReviewer())
+        self.assertEqual(result["status"], "not_run")
+
+    def test_kernel_lock_detects_worker_not_stale_pid(self):
+        self.assertFalse(tasks.worker_alive(self.directory))
+        with tasks.task_lock(self.directory / "worker.lock"):
+            self.assertTrue(tasks.worker_alive(self.directory))
+        self.assertFalse(tasks.worker_alive(self.directory))
+
+    def test_wait_timeout_returns_while_actual_worker_continues(self):
+        code = """import fcntl,json,pathlib,sys,time
+p=pathlib.Path(sys.argv[1]); f=(p/'worker.lock').open('a'); fcntl.flock(f,fcntl.LOCK_EX)
+time.sleep(0.6)
+r=json.loads((p/'result.json').read_text()); r['status']='clear'
+(p/'result.json').write_text(json.dumps(r))
+"""
+        actual = subprocess.Popen
+        children = []
+        def spawn(*args, **kwargs):
+            child = actual([os.sys.executable, "-c", code, str(self.directory)], **kwargs)
+            children.append(child)
+            return child
+        with patch.object(tasks.subprocess, "Popen", side_effect=spawn):
+            tasks.launch(self.directory, 0.01)
+        self.assertTrue(tasks.worker_alive(self.directory))
+        self.assertEqual(tasks.load(self.directory / "result.json")["status"], "running")
+        children[0].wait(timeout=5)
+        self.assertEqual(tasks.load(self.directory / "result.json")["status"], "clear")
+
+    def test_cross_cannot_drop_previous_findings(self):
+        class Dropping(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(Dropping, inner).run(*args, **kwargs)
+                result["findings"] = []
+                for item in result["assessments"]:
+                    item["status"] = "clear"
+                return result
+        calls = [0]
+        def factory(config):
+            calls[0] += 1
+            return FakeReviewer(issue=self.issue()) if calls[0] <= 2 else Dropping()
+        result = tasks.execute(self.directory, factory)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertTrue(result["summary"].startswith("Incomplete:"))
+
+    def test_unresolved_id_without_retained_evidence_cannot_clear(self):
+        class Dangling(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(Dangling, inner).run(*args, **kwargs)
+                result["unresolved_ids"] = ["no-evidence"]
+                return result
+        self.assertEqual(tasks.execute(self.directory, lambda config: Dangling())["status"], "interrupted")
+
+    def test_revised_assessment_replaces_old_conclusion(self):
+        old = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Old issue."}]}
+        reply = {"status": "clear", "findings": [], "assessments": [
+            {"path": "a.py", "status": "clear", "reason": "Counterevidence resolved it."},
+            {"path": "b.py", "status": "clear", "reason": "Reviewed."}]}
+        result = tasks.aggregate_assessments(old, reply, self.snapshot)
+        self.assertEqual({item["path"]: item["status"] for item in result}, {"a.py": "clear", "b.py": "clear"})
+        reply["assessments"].pop(0)
+        with self.assertRaisesRegex(Exception, "Revise"):
+            tasks.aggregate_assessments(old, reply, self.snapshot)
+
+    def test_partial_all_paths_is_not_terminal_without_stage_conclusion(self):
+        class NotFinished(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(NotFinished, inner).run(*args, **kwargs)
+                result["status"] = "partial"
+                result["incomplete_reason"] = "Further judgment is required."
+                return result
+        self.assertEqual(tasks.execute(self.directory, lambda config: NotFinished())["status"], "interrupted")
+
+    def test_progress_rationales_do_not_overflow_later_prompts(self):
+        rows = [{"path": f"file{i}.py", "status": "clear", "reason": "x" * 2000} for i in range(1565)]
+        progress = {"assessments": rows, "findings": [], "resolved": [], "unresolved_ids": []}
+        prompt = tasks.make_prompt(self.request, self.snapshot, "cross", [], [progress, progress], progress)
+        self.assertLess(len(prompt), 200_000)
+
+    def test_preexisting_origin_without_old_quote_becomes_uncertain(self):
+        issue = self.issue()
+        issue.update(origin="pre_existing", baseline_line=1)
+        result = tasks.execute(self.directory, lambda config: FakeReviewer(issue=copy.deepcopy(issue)))
+        self.assertEqual(result["status"], "issues")
+        self.assertTrue(all(item["origin"] == "uncertain" for item in result["findings"]))
+
+    def test_associated_assessments_do_not_reject_valid_target_conclusions(self):
+        class WithContext(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(WithContext, inner).run(*args, **kwargs)
+                result["assessments"].append({"path": "outside.py", "status": "clear",
+                    "reason": "Associated context only, not a required review target."})
+                result["covered_paths"].append("outside.py")
+                return result
+        result = tasks.execute(self.directory, lambda config: WithContext())
+        self.assertEqual(result["status"], "clear")
+        self.assertEqual({item["path"] for item in result["assessments"]}, {"a.py", "b.py"})
+
+    def test_accounting_failure_retains_new_verified_finding_for_resume(self):
+        outer = self
+        class OmittedPrior(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(OmittedPrior, inner).run(*args, **kwargs)
+                path = "a.py" if inner.calls == 1 else "b.py"
+                issue = outer.issue(path)
+                issue["id"] = "first" if inner.calls == 1 else "new-second"
+                result.update(status="partial", covered_paths=[path], findings=[issue], current_category="logic",
+                    assessments=[{"path": path, "status": "issues", "reason": "Verified this selected source."}])
+                return result
+        with self.assertRaises(Exception):
+            tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], OmittedPrior())
+        saved = tasks.load(self.directory / "stages/reviewer-1.json")
+        self.assertEqual({item["id"] for item in saved["findings"]}, {"reviewer-1:first", "reviewer-1:new-second"})
+        visible = tasks.load(self.directory / "result.json")["partial_findings"]
+        self.assertEqual(len(visible), 2)
+
+    def test_terminal_reply_cannot_discard_its_declared_essential_gap(self):
+        class EssentialGap(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(EssentialGap, inner).run(*args, **kwargs)
+                result.update(status="issues", incomplete_reason="Essential source context has not been reviewed.")
+                return result
+        self.assertEqual(tasks.execute(self.directory, lambda config: EssentialGap())["status"], "interrupted")
+
+    def test_aggregate_failure_retains_new_verified_finding(self):
+        outer = self
+        class Contradiction(FakeReviewer):
+            def run(inner, *args, **kwargs):
+                result = super(Contradiction, inner).run(*args, **kwargs)
+                path = "a.py" if inner.calls == 1 else "b.py"
+                issue = outer.issue(path)
+                issue["id"] = path
+                result.update(status="partial" if inner.calls == 1 else "issues", covered_paths=[path], findings=[issue],
+                    current_category="logic", assessments=[{"path": path, "status": "issues", "reason": "Verified source evidence."}])
+                return result
+        with self.assertRaises(Exception):
+            tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], Contradiction())
+        result = tasks.load(self.directory / "stages/reviewer-1.json")
+        self.assertEqual({item["path"] for item in result["findings"]}, {"a.py", "b.py"})
+        self.assertFalse(result["complete"])
+
+    def test_only_binary_targets_do_not_claim_code_approval_or_call_agent(self):
+        (self.repo / "image.bmp").write_bytes(b"BM\0binary")
+        snapshot = freeze_snapshot(self.repo, self.state, includes=["image.bmp"])
+        self.request.update(tree=snapshot.tree, snapshot_root=str(snapshot.root))
+        tasks.save(self.directory / "request.json", self.request)
+        def unexpected(config):
+            self.fail("Binary-only selection must not start a semantic code reviewer")
+        result = tasks.execute(self.directory, unexpected)
+        self.assertEqual(result["status"], "not_run")
+        self.assertEqual(result["limitations"][0]["path"], "image.bmp")
+
+    def test_format_feedback_names_missing_fields_and_exact_rule_line(self):
+        issue = self.issue()
+        del issue["baseline_line"]
+        issue["rule_quote"] = " Avoid invalid values."
+        text = tasks.correction_feedback({"findings": [issue]}, ["findings/0: baseline_line is required"],
+            self.request, tasks.LazySources(self.snapshot))
+        self.assertIn("baseline_line", text)
+        self.assertIn("rules.md:1", text)
+        self.assertIn('"Avoid invalid values."', text)
+
+    def test_mixed_binary_cannot_be_mislabeled_as_text_clear(self):
+        (self.repo / "image.bmp").write_bytes(b"BM\0binary")
+        snapshot = freeze_snapshot(self.repo, self.state)
+        self.request.update(tree=snapshot.tree, snapshot_root=str(snapshot.root))
+        tasks.save(self.directory / "request.json", self.request)
+        result = tasks.execute(self.directory, lambda config: FakeReviewer())
+        self.assertEqual(result["status"], "clear")
+        self.assertIn("image.bmp", {item["path"] for item in result["limitations"]})
+        self.assertEqual(next(item for item in result["assessments"] if item["path"] == "image.bmp")["status"], "not_reviewable")
+
+
+if __name__ == "__main__":
+    unittest.main()

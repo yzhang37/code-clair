@@ -24,6 +24,11 @@ def main():
         instructions = _CONTEXT_INSTRUCTIONS
         tools = ["--tools", "read,grep,find,ls,clarity_read_file", "--extension",
                  str(Path(__file__).with_name("pi_context_guard.mjs"))]
+        if os.environ.get("CLARITY_CODE_JOB") == "1":
+            from model_common import _CODE_JOB_INSTRUCTIONS
+
+            instructions = _CODE_JOB_INSTRUCTIONS
+            tools[1] = "clarity_list_files,clarity_read_file,clarity_search"
     args = [binary, *sys.argv[1:], *tools, "--no-extensions", "--no-skills",
             "--no-prompt-templates", "--no-context-files", "--no-approve", "--no-session",
             "--system-prompt", instructions, "--append-system-prompt", "", "--offline"]

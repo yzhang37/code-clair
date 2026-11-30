@@ -5,6 +5,7 @@
 
 import codecs
 import json
+from pathlib import Path
 import struct
 import sys
 import unittest
@@ -56,9 +57,8 @@ class GitReviewFileTests(unittest.TestCase):
 
     def review(self, *, baseline=None):
         """review() 使用真实安装后的命令，读取最终记录而不是只看终端的成功字样。"""
-        command = ([sys.executable, str(self.host / ".clarity/engine/runner/review.py"),
-                    "review", "--target", "HEAD", "--baseline", baseline]
-                   if baseline is not None else ["make", "review"])
+        command = [sys.executable, str(self.host / ".clarity/engine/runner/review.py"),
+                   "review", "--target", "HEAD", "--baseline", baseline or "HEAD"]
         completed = self.run_command(command, check=False)
         report, directory = self.result()
         return completed, report, directory
@@ -66,56 +66,54 @@ class GitReviewFileTests(unittest.TestCase):
     def prompt_calls(self, snapshot):
         return [call for call in self.calls() if call["packet"]["snapshot_id"] == snapshot]
 
+    def snapshot(self, directory):
+        request = json.loads((directory / 'request.json').read_text())
+        return json.loads((Path(request['snapshot_root']) / 'snapshot.json').read_text())
+
     def assert_code_stages(self, report, current, baseline):
         """assert_code_stages() 分别核对四个代码阶段的实际交付，未审路径不能靠声称覆盖通过。"""
         calls = self.prompt_calls(report["snapshot_id"])
         self.assertEqual({call["stage"] for call in calls},
-                         {"reviewer-1", "reviewer-2", "cross", "summarize"})
+                         {"reviewer-1", "reviewer-2", "cross", "summary"})
         for call in calls:
             if call["stage"] == "health":
                 continue
             self.assertEqual(call["context"], {"current": current, "baseline": baseline})
-            self.assertEqual(set(call["context_manifest"]["current_files"]), set(current))
-            self.assertEqual(set(call["context_manifest"]["baseline_changed_files"]), set(baseline))
-            self.assertEqual(call["packet"]["unreviewed_files"], report["unreviewed_files"])
+            self.assertEqual({path for path, item in call["context_manifest"]["current_files"].items() if item['readable']}, set(current))
+            self.assertEqual({path for path, item in call["context_manifest"]["baseline_changed_files"].items() if item['readable']}, set(baseline))
 
     def assert_unreviewed(self, report, directory, expected):
         """assert_unreviewed() 同时核对输入和结果中的原对象身份，不把未审材料静默从范围抹掉。"""
-        self.assertEqual(report["status"], "incomplete")
-        self.assertEqual(set(report["unreviewed_files"]), {"current", "baseline"})
-        source = json.loads((directory / "input.json").read_text())
-        self.assertEqual(source["unreviewed_files"], report["unreviewed_files"])
+        self.assertIn(report['status'], {'clear', 'issues', 'not_run'})
+        source = self.snapshot(directory)
+        limitations = {item['path'] for item in report['limitations']}
         for version, names in expected.items():
-            self.assertEqual(set(report["unreviewed_files"][version]), set(names))
-            tree = source["tree"] if version == "current" else source["baseline"]
+            entries = source['files'] if version == 'current' else source['baseline_files']
+            tree = source["tree"] if version == "current" else source["baseline_tree"]
             for name in names:
-                item = report["unreviewed_files"][version][name]
+                item = entries.get(name, source['files'].get(name, {}))
+                self.assertFalse(item['readable'])
                 self.assertEqual(item["oid"], self.git(self.host, "rev-parse", tree + ":" + name))
                 self.assertEqual(item["mode"], "100644")
                 self.assertTrue(item["reason"])
                 self.assertNotIn("text", item)
                 if version == "current":
-                    self.assertNotIn(name, report.get("covered_paths", []))
-                self.assertIn(name, (directory / "report.md").read_text())
+                    self.assertIn(name, limitations)
+                    self.assertIn(name, (directory / "report.md").read_text())
 
     def assert_source_encodings(self, report, directory, expected=None):
         """assert_source_encodings() 核对原编码随输入和实际模型请求交付，不从 UTF-8 投影反推原文件编码。"""
-        source = json.loads((directory / "input.json").read_text())
+        source = self.snapshot(directory)
         code = [call for call in self.prompt_calls(report["snapshot_id"]) if call["stage"] != "health"]
         self.assertEqual(len(code), 4)
-        if expected is None:
-            self.assertNotIn("source_encodings", source)
-            for call in code:
-                self.assertNotIn("source_encodings", call["packet"])
-                self.assertNotIn("source_encoding_note", call["packet"])
-        else:
-            self.assertEqual(source["source_encodings"], expected)
-            for call in code:
-                self.assertEqual(call["packet"]["source_encodings"], expected)
-                note = call["packet"]["source_encoding_note"]
-                self.assertIn("decoded", note)
-                self.assertIn("does not establish", note)
-                self.assertIn("does not specify byte order", note)
+        actual = {version: {path: item['encoding'] for path, item in source[key].items()
+                            if item.get('encoding') not in (None, 'utf-8')}
+                  for version, key in (('current', 'files'), ('baseline', 'baseline_files'))}
+        self.assertEqual(actual, expected or {'current': {}, 'baseline': {}})
+        for call in code:
+            for version, key in (('current', 'current_files'), ('baseline', 'baseline_changed_files')):
+                for path, encoding in actual[version].items():
+                    self.assertEqual(call['context_manifest'][key][path]['encoding'], encoding)
 
     def test_unchanged_class_and_bitmap_do_not_stop_source_review_or_erase_findings(self):
         """test_unchanged_class_and_bitmap_do_not_stop_source_review_or_erase_findings() 以未变资源隔离新门槛，保留原源码质疑。"""
@@ -123,12 +121,12 @@ class GitReviewFileTests(unittest.TestCase):
             "compiled.class": CLASS_BYTES, "image.bmp": BITMAP_BYTES,
         })
         completed, report, directory = self.review()
-        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+        self.assertEqual(completed.returncode, 1, completed.stdout + completed.stderr)
         self.assert_unreviewed(report, directory,
                                {"current": {"compiled.class", "image.bmp"},
                                 "baseline": {"compiled.class", "image.bmp"}})
-        self.assertEqual(report["code_review_status"], "issues")
-        self.assertEqual(set(report["covered_paths"]), {"legacy.py"})
+        self.assertEqual(report["status"], "issues")
+        self.assertEqual({item['path'] for item in report['assessments'] if item['status'] != 'not_reviewable'}, {"legacy.py"})
         self.assertTrue(report["findings"])
         self.assertTrue(all(item["path"] == "legacy.py" and item["code_quote"] == "    return values[0]"
                             for item in report["findings"]))
@@ -136,12 +134,12 @@ class GitReviewFileTests(unittest.TestCase):
         self.assert_source_encodings(report, directory)
         before_calls = len(self.calls())
         again, repeated, repeated_directory = self.review()
-        self.assertEqual(again.returncode, 2)
+        self.assertEqual(again.returncode, 1)
         self.assertEqual(repeated["snapshot_id"], report["snapshot_id"])
-        self.assertEqual(repeated["unreviewed_files"], report["unreviewed_files"])
+        self.assertEqual(repeated["limitations"], report["limitations"])
         self.assertEqual(repeated_directory, directory)
         self.assertEqual(len(self.calls()), before_calls)
-        self.assertEqual(repeated["code_review_status"], "issues")
+        self.assertEqual(repeated["status"], "issues")
 
     def test_added_deleted_and_encoding_changed_resources_retain_both_versions(self):
         """test_added_deleted_and_encoding_changed_resources_retain_both_versions() 保留新旧原对象，文本变二进制时仍交付旧正文。"""
@@ -158,27 +156,27 @@ class GitReviewFileTests(unittest.TestCase):
             "legacy.py": FIXED.encode(),
         })
         completed, report, directory = self.review(baseline=baseline)
-        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assert_unreviewed(report, directory,
                                {"current": {"image.bmp", "becomes-binary.txt"},
                                 "baseline": {"removed.class", "legacy-encoding.txt"}})
-        self.assertEqual(report["code_review_status"], "clear")
+        self.assertEqual(report["status"], "clear")
         self.assertFalse(report["findings"])
-        self.assertEqual(set(report["covered_paths"]), {"legacy.py", "legacy-encoding.txt"})
+        self.assertEqual({item['path'] for item in report['assessments'] if item['status'] != 'not_reviewable'}, {"legacy.py", "legacy-encoding.txt"})
         self.assert_code_stages(report, {"legacy.py": FIXED, "legacy-encoding.txt": decoded},
                                 {"legacy.py": "def first(values):\n    return values[0]\n",
                                  "becomes-binary.txt": "BEFORE = True\n"})
         self.assert_source_encodings(report, directory,
                                      {"current": {"legacy-encoding.txt": "utf-16"}, "baseline": {}})
 
-    def test_unknown_encoding_does_not_invent_a_utf8_text_or_a_pass(self):
+    def test_unknown_encoding_keeps_raw_identity_and_an_explicit_text_review_limitation(self):
         self.commit_files("Unknown encoded text", {"legacy.py": FIXED.encode(),
                           "legacy-encoding.txt": "你好".encode("gbk")})
         completed, report, directory = self.review()
-        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assert_unreviewed(report, directory,
                                {"current": {"legacy-encoding.txt"}, "baseline": {"legacy-encoding.txt"}})
-        self.assertEqual(report["code_review_status"], "clear")
+        self.assertEqual(report["status"], "clear")
         self.assert_code_stages(report, {"legacy.py": FIXED}, {})
         self.assert_source_encodings(report, directory)
 
@@ -193,9 +191,9 @@ class GitReviewFileTests(unittest.TestCase):
                 completed, report, directory = self.review(baseline=baseline)
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                 self.assertEqual(report["status"], "clear")
-                self.assertFalse(any(report.get("unreviewed_files", {}).values()))
-                source = json.loads((directory / "input.json").read_text())
-                self.assertEqual(source["files"]["legacy.py"], self.git(self.host, "rev-parse", "HEAD:legacy.py"))
+                self.assertFalse(report['limitations'])
+                source = self.snapshot(directory)
+                self.assertEqual(source["files"]["legacy.py"]['oid'], self.git(self.host, "rev-parse", "HEAD:legacy.py"))
                 for call in self.prompt_calls(report["snapshot_id"]):
                     if call["stage"] != "health":
                         self.assertEqual(call["context"], {"current": {"legacy.py": decoded},
@@ -210,7 +208,7 @@ class GitReviewFileTests(unittest.TestCase):
         (self.host / "legacy.py").unlink()
         self.commit_files("Binary-only snapshot", {"compiled.class": CLASS_BYTES})
         completed, report, directory = self.review()
-        self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assert_unreviewed(report, directory,
                                {"current": {"compiled.class"}, "baseline": {"compiled.class"}})
         self.assertFalse(self.calls())
@@ -261,10 +259,9 @@ class GitReviewFileTests(unittest.TestCase):
         config_path.write_text(json.dumps(config))
         original = config_path.read_bytes()
         completed, report, _ = self.review()
-        self.assertEqual(report['status'], 'incomplete')
-        self.assertEqual(report['code_review_status'], 'issues', completed.stdout + completed.stderr)
+        self.assertEqual(report['status'], 'issues', completed.stdout + completed.stderr)
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn(case, report['unreviewed_files']['current'])
+        self.assertIn(case, {item['path'] for item in report['limitations']})
         self.assertEqual(config_path.read_bytes(), original)
         self.assert_code_stages(report, {'legacy.py': 'def first(values):\n    return values[0]\n'}, {})
         self.assertTrue(report['findings'])

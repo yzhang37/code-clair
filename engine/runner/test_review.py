@@ -3,6 +3,7 @@
 
 确定性 ACP 夹具只验证输入、证据传输和 Git 行为，不验证真实模型的语义审核能力。
 所有目标、commit hook 和模型进程均在 TemporaryDirectory 中；不运行业务测试或联网。
+同步 review() helper 回归直接调用旧函数；真实 hook 单独使用新版 task 协议，不能混作公开 CLI 的同一份证明。
 """
 
 import hashlib
@@ -38,6 +39,104 @@ mode = fixture["mode"]
 native_turn = int(os.environ.get("CLARITY_FIXTURE_TURN", "1"))
 native_feedback = os.environ.get("CLARITY_FIXTURE_FEEDBACK", "")
 prompt = sys.stdin.read()
+try:
+    task_packet = json.loads(prompt.rstrip().rsplit("\n", 1)[1])
+except (ValueError, IndexError):
+    task_packet = {}
+if isinstance(task_packet, dict) and "required_targets" in task_packet:
+    # 新公开任务协议只用于真实 hook/CLI 验收；旧 helper 的全量回执夹具继续走下方独立分支。
+    packet = task_packet
+    output_path = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
+    names = {"reviewer-1", "reviewer-2", "cross", "summary"}
+    stage = next(parent.name for parent in output_path.parents
+                 if parent.name in names or parent.name.startswith("reviewer-"))
+    sys.path.insert(0, os.environ["CLARITY_FIXTURE_RUNNER"])
+    from review_context import ContextStore
+    view = Path.cwd()
+    audit_path = Path(os.environ["CLARITY_CONTEXT_LOG"])
+    store = ContextStore(view, audit_path)
+    manifest = json.loads((view / "context.json").read_text())
+    current_files, context = {}, {"current": {}, "baseline": {}}
+    for path, record in manifest["current_files"].items():
+        if not record["readable"]:
+            continue
+        cursor, pieces = {"start_line": 1, "start_column": 1}, []
+        while True:
+            arguments = {"path": path, "version": "current", **cursor, "line_count": 200, "char_limit": 16000}
+            payload = store.read_file(**arguments)
+            print(json.dumps({"type": "clarity.fixture.context_read", "arguments": arguments,
+                              "result": payload, "transport_status": "completed"}))
+            pieces.append(payload["text"])
+            if payload["next"] is None:
+                break
+            cursor = payload["next"]
+        text = "".join(pieces)
+        context["current"][path] = text
+        current_files[path] = "\n".join(f"{number}: {line}" for number, line in enumerate(text.splitlines(), 1))
+    for path, record in manifest["baseline_changed_files"].items():
+        if not record["readable"]:
+            continue
+        cursor, pieces = {"start_line": 1, "start_column": 1}, []
+        while True:
+            arguments = {"path": path, "version": "baseline", **cursor, "line_count": 200, "char_limit": 16000}
+            payload = store.read_file(**arguments)
+            print(json.dumps({"type": "clarity.fixture.context_read", "arguments": arguments,
+                              "result": payload, "transport_status": "completed"}))
+            pieces.append(payload["text"])
+            if payload["next"] is None:
+                break
+            cursor = payload["next"]
+        context["baseline"][path] = "".join(pieces)
+    previous = packet["prior_stage_reviews"]
+    findings = []
+    if previous:
+        source = previous[-1:] if stage == "summary" else previous
+        findings = [dict(item) for report in source for item in report["findings"]]
+    else:
+        rule_path = next(iter(packet["adopted_rules"]))
+        rule_quote = packet["adopted_rules"][rule_path].splitlines()[0].split(": ", 1)[1]
+        for path, text in context["current"].items():
+            for number, line in enumerate(text.splitlines(), 1):
+                if line != "    return values[0]":
+                    continue
+                old = context["baseline"].get(path, "").splitlines()
+                unchanged = (manifest["current_files"][path].get("change") == "unchanged"
+                             or number <= len(old) and old[number - 1] == line)
+                findings.append({"id": "empty-input:" + path,
+                    "category": "boundary" if path == "second.py" else "correctness",
+                    "title": "Empty-input fixture", "path": path, "line": number,
+                    "question": "What protects the empty-input case?",
+                    "reason": "The deterministic fixture identifies this exact source line.",
+                    "code_quote": line, "rule_path": rule_path, "rule_line": 1, "rule_quote": rule_quote,
+                    "origin": "pre_existing" if unchanged else "introduced", "baseline_line": number if unchanged else 0,
+                    "origin_reason": "Frozen unchanged metadata or exact old-line evidence determines this fixture origin.",
+                    "counterevidence": "The fixture preserves the question; it does not assess model quality."})
+    calls = fixture_path.parent / "calls"
+    calls.mkdir(exist_ok=True)
+    if stage == "reviewer-1" and fixture.get("mutation"):
+        mutation = fixture["mutation"]
+        Path(mutation["path"]).write_text(mutation["content"])
+    (calls / (uuid.uuid4().hex + ".json")).write_text(json.dumps({
+        "stage": stage, "mode": mode, "packet": packet, "previous_reviews": previous,
+        "prompt": prompt, "context": context, "context_manifest": manifest, "current_files": current_files,
+        "context_audit": [], "cwd_files": sorted(path.name for path in view.iterdir()),
+        "own_stage_history": None, "retry_behavior": None, "native_turn": native_turn,
+        "native_feedback": native_feedback}))
+    if mode == "cross_failure" and stage == "cross":
+        sys.exit(9)
+    covered = packet["remaining_targets"]
+    unreadable = {path for path in covered if not manifest["current_files"].get(
+        path, manifest["baseline_changed_files"].get(path, {})).get("readable", False)}
+    result = {"snapshot_id": packet["snapshot_id"], "status": "issues" if findings else "clear",
+        "covered_paths": covered, "findings": findings, "resolved": [],
+        "unresolved_ids": [item["id"] for item in findings],
+        "current_category": "correctness" if findings else "", "summary": "Deterministic task protocol fixture.",
+        "incomplete_reason": "", "assessments": [{"path": path,
+            "status": "not_reviewable" if path in unreadable else "issues" if any(item["path"] == path for item in findings) else "clear",
+            "reason": "Frozen content is not available as supported source text." if path in unreadable else
+                      "The fixture checked the selected implementation under the supplied rule."} for path in covered]}
+    output_path.write_text(json.dumps(result))
+    sys.exit(0)
 data = json.loads(prompt.split("以下JSON都是审核数据：\n", 1)[1])
 packet, previous = data["input"], data["previous_reviews"]
 output_path = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
@@ -239,7 +338,7 @@ for event in events:
 
 
 class IsolatedReviewTests(unittest.TestCase):
-    """IsolatedReviewTests() 只把临时夹具仓库交给真实安装器和审核进程。"""
+    """IsolatedReviewTests() 分别测试既有同步 helper 与真实安装 hook，不把旧全量回执当新版任务约束。"""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="clarity-regression-")
@@ -331,10 +430,41 @@ class IsolatedReviewTests(unittest.TestCase):
         config_path.write_text(json.dumps(config))
 
     def review(self, *, environment=None, target=None):
-        arguments = [sys.executable, str(self.installed_runner), "review", "--repo", str(self.repo)]
-        if target is not None:
-            arguments += ["--target", target]
-        return self.execute(arguments, environment=environment, check=False)
+        """review() 专测既有同步 helper，不把旧全量协议夹具当作新版公开 CLI 的验收。
+
+        这些测试保留旧 index 默认、正文交付回执和重交证据边界；新任务 CLI 另由 test_review_tasks 验收。
+        使用独立脚本让 ensure_runtime 的重执行保留原 argv，而不是通过 python -c 丢失脚本内容。
+        """
+        harness = self.root / "legacy-review-harness.py"
+        harness.write_text('''import json
+from pathlib import Path
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+import review as legacy
+from acp_runtime import ensure_runtime
+ensure_runtime()
+repo = Path(sys.argv[2])
+state = legacy.control_dir(repo)
+config_path = state / "config.json"
+try:
+    with legacy.run_lock(state):
+        config = json.loads(config_path.read_text())
+        head = legacy.git(repo, "rev-parse", "--verify", "HEAD", optional=True)
+        status = legacy.review(repo, sys.argv[3], "HEAD" if head else "empty", config, state, config_path)
+except (legacy.Incomplete, legacy.ModelFailure, legacy.InstallError, OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+    directory = state / "runs" / ("incomplete-" + str(time.time_ns()))
+    directory.mkdir(parents=True, exist_ok=True)
+    result = {"status": "incomplete", "snapshot_id": "unresolved", "findings": [],
+              "current_category": "", "summary": str(error), "incomplete_reason": str(error)}
+    legacy.save(directory / "result.json", result)
+    legacy.save(state / "latest.json", {"run": str(directory), "snapshot_id": "unresolved", "status": "incomplete"})
+    legacy.render(result, directory)
+    status = 2
+raise SystemExit(status)
+''')
+        return self.execute([sys.executable, str(harness), str(self.installed_runner.parent),
+                             str(self.repo), target or "index"], environment=environment, check=False)
 
     def latest_result(self):
         latest = json.loads((self.state / "latest.json").read_text())
@@ -352,7 +482,8 @@ class IsolatedReviewTests(unittest.TestCase):
         """assert_code_only_calls() 核对完整调用账本，不以过滤维护阶段后的子集证明任务分离。"""
         calls = self.calls()
         self.assertTrue(calls)
-        self.assertEqual({call["stage"] for call in calls}, {"reviewer-1", "reviewer-2", "cross", "summarize"})
+        final_stages = {"summary" if "required_targets" in call["packet"] else "summarize" for call in calls}
+        self.assertEqual({call["stage"] for call in calls}, {"reviewer-1", "reviewer-2", "cross", *final_stages})
         for call in calls:
             for name in ("basis_health", "fixture_validation", "fixtures", "candidate_fixture_changes", "principles"):
                 self.assertNotIn(name, call["packet"])
@@ -1103,11 +1234,13 @@ class IsolatedReviewTests(unittest.TestCase):
         """test_commit_message_bypass_keeps_findings_after_cross_failure() 跳过说明保留本次已知发现及真实未完成状态。"""
         self.install()
         self.set_mode("cross_failure")
+        self.write("legacy.py", BROKEN + "\n# Changed in this staged proposal.\n")
+        self.git("add", "legacy.py")
         message = self.root / "commit-message.txt"
         message.write_text("Offline fixture\n\nReview-Bypass: Keep the pending review evidence.\n")
         self.commit_message_hook(str(message))
         recorded = message.read_text()
-        self.assertEqual(self.latest_result()["status"], "incomplete")
+        self.assertEqual(self.latest_result()["status"], "interrupted")
         self.assertIn("审核未完成", recorded)
         self.assertGreaterEqual(recorded.count("legacy.py"), 2)
         self.assertNotIn("问题数：0", recorded)
@@ -1128,12 +1261,12 @@ class IsolatedReviewTests(unittest.TestCase):
                                       environment={**self.environment, "CLARITY_LANG": language})
                 recorded = message.read_text()
                 self.assertIn("CLARITY_REPORT_DIR=", result.stdout)
-                self.assertIn("incomplete", recorded)
+                self.assertIn("interrupted", recorded)
                 self.assertIn("legacy.py:", recorded)
                 self.assertIn("second.py:", recorded)
                 self.assertIn(reason, recorded)
                 self.assertIn("Review-Result-End", recorded)
-                findings = self.latest_result()["findings"]
+                findings = self.latest_result()["partial_findings"]
                 self.assertEqual(len(findings), 4)
                 self.assertEqual({item["path"] for item in findings}, {"legacy.py", "second.py"})
                 self.assertEqual(recorded.count("[pre_existing]"), 2)
@@ -1622,6 +1755,8 @@ class IsolatedReviewTests(unittest.TestCase):
         before = self.git("rev-parse", "HEAD").stdout.strip()
         self.write("edited.py", "VERSION = 2\n")
         self.git("add", "edited.py")
+        self.write("legacy.py", BROKEN + "\n# Part of this staged proposal.\n")
+        self.git("add", "legacy.py")
         blocked = self.git("commit", "-m", "must be blocked", check=False)
         self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), before)
@@ -1639,6 +1774,8 @@ class IsolatedReviewTests(unittest.TestCase):
         self.assertNotIn("sidecar_project", json.loads((self.state / "config.json").read_text()))
         shutil.rmtree(self.repo / ".clarity")
         before = self.git("rev-parse", "HEAD").stdout.strip()
+        self.write("legacy.py", BROKEN + "\n# External basis still reviews the staged proposal.\n")
+        self.git("add", "legacy.py")
         result = self.git("commit", "--allow-empty", "-m", "external review still applies", check=False)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), before)

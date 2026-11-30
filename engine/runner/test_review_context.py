@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import review_context
 from model_common import ModelFailure
-from review_context import ContextStore, EXCERPT_CHARS, assess_delivery, make_reply_feedback, materialize_context
+from review_context import ContextStore, EXCERPT_CHARS, assess_delivery, make_reply_feedback, materialize_context, prepare_snapshot_context
 
 
 REPLY_SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}},
@@ -1202,6 +1202,139 @@ class ReviewContextTests(unittest.TestCase):
             receipt = assess_delivery(context, log, events_path=self.write_events(corrupted))
             self.assertFalse(receipt["complete"])
             self.assertEqual(indices.call_count, 1)
+
+
+class SnapshotContextTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="clarity-snapshot-context-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name) / "frozen"
+        self.root.mkdir()
+        self.context = {"snapshot_root": str(self.root), "current_files": {}, "baseline_changed_files": {},
+                        "target_paths": [], "follow_context": True}
+
+    def source(self, path, text, version="current", *, encoding="utf-8", mode="100644", algorithm="sha1"):
+        raw = text.encode(encoding) if isinstance(text, str) else text
+        key = "current_files" if version == "current" else "baseline_changed_files"
+        digest = hashlib.new(algorithm)
+        digest.update(f"blob {len(raw)}\0".encode("ascii") + raw)
+        record = {"oid": digest.hexdigest(), "mode": mode, "kind": "blob", "size": len(raw),
+                  "readable": mode in ("100644", "100755"), "encoding": encoding}
+        self.context[key][path] = record
+        if record["readable"]:
+            target = self.root / version / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            target.chmod(0o444)
+        return record
+
+    def store(self):
+        prepare_snapshot_context(self.context)
+        return ContextStore(self.root, Path(self.temporary.name) / "access.jsonl")
+
+    def test_snapshot_initialization_and_inventory_do_not_read_or_hash_source(self):
+        self.source("large.py", "payload\n" * 100_000)
+        with patch.object(review_context.hashlib, "sha1", side_effect=AssertionError("eager source hashing")), \
+                patch.object(ContextStore, "_text", side_effect=AssertionError("eager source read")):
+            store = self.store()
+            inventory = store.list_files()
+        self.assertEqual(inventory["files"][0]["lines"], None)
+        self.assertNotIn("text", inventory["files"][0])
+        self.assertEqual(store.read_file("large.py", line_count=1)["text"], "payload\n")
+
+    def test_snapshot_source_identity_is_checked_on_demand_and_cached(self):
+        self.source("a.py", "first\nsecond\n")
+        store = self.store()
+        with patch.object(review_context.hashlib, "sha1", wraps=hashlib.sha1) as digest:
+            self.assertEqual(store.read_file("a.py", line_count=1)["text"], "first\n")
+            self.assertEqual(store.read_file("a.py", start_line=2)["text"], "second\n")
+            self.assertEqual(digest.call_count, 1)
+        target = self.root / "current/a.py"
+        target.chmod(0o644)
+        target.write_text("replacement\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            store.read_file("a.py")
+
+    def test_snapshot_substitution_before_first_read_cannot_adopt_another_blob(self):
+        self.source("a.py", "original\n")
+        store = self.store()
+        target = self.root / "current/a.py"
+        target.chmod(0o644)
+        target.write_text("modified\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            store.read_file("a.py")
+
+    def test_snapshot_unreadable_items_are_explicit_and_do_not_cancel_search(self):
+        self.source("source.py", "needle\n")
+        self.source("binary.bin", b"\0needle\xff")
+        self.source("link", "outside", mode="120000")
+        self.source("module", "gitlink", mode="160000")["size"] = None
+        store = self.store()
+        self.assertEqual(store.list_files()["total"], 4)
+        reply = store.read_file("binary.bin")
+        self.assertFalse(reply["readable"])
+        self.assertIsNone(reply["text"])
+        self.assertEqual(reply["reason"], "binary_or_non_utf8")
+        self.assertFalse(store.read_file("link")["readable"])
+        found = store.search("needle")
+        self.assertEqual([item["path"] for item in found["matches"]], ["source.py"])
+        self.assertEqual({item["path"] for item in found["unreadable"]}, {"binary.bin", "link", "module"})
+
+    def test_follow_off_enforces_paths_and_selected_lines_without_hiding_old_evidence(self):
+        self.source("target.py", "OUTSIDE_ONE\nselected\nOUTSIDE_THREE\nselected_again\nOUTSIDE_FIVE\n")
+        self.source("target.py", "baseline evidence\n", "baseline")
+        self.source("related.py", "OUTSIDE_RELATED\n")
+        self.context.update(target_paths=["target.py"], follow_context=False,
+                            line_ranges={"target.py": [[2, 2], [4, 4]]})
+        store = self.store()
+        self.assertEqual(store.list_files()["total"], 1)
+        with self.assertRaisesRegex(ValueError, "Unknown context path"):
+            store.read_file("related.py")
+        with self.assertRaisesRegex(ValueError, "outside selected line"):
+            store.read_file("target.py")
+        first = store.read_file("target.py", start_line=2)
+        self.assertEqual(first["text"], "selected\n")
+        self.assertEqual(first["next"], {"start_line": 4, "start_column": 1})
+        last = store.read_file("target.py", **first["next"])
+        self.assertEqual(last["text"], "selected_again\n")
+        self.assertIsNone(last["next"])
+        self.assertTrue(last["scope_limited"])
+        self.assertEqual(store.search("OUTSIDE")["total"], 0)
+        self.assertEqual(store.read_file("target.py", version="baseline")["text"], "baseline evidence\n")
+
+    def test_default_follow_allows_associated_source_without_changing_target_list(self):
+        self.source("target.py", "target\n")["change"] = "added"
+        self.source("related.py", "related\n")["change"] = "unchanged"
+        self.context["target_paths"] = ["target.py"]
+        store = self.store()
+        self.assertEqual(store.read_file("related.py")["text"], "related\n")
+        changes = {entry["path"]: entry["change"] for entry in store.list_files()["files"]}
+        self.assertEqual(changes, {"target.py": "added", "related.py": "unchanged"})
+        with self.assertRaisesRegex(ValueError, "Unknown context path"):
+            store.read_file("target.py", version="baseline")
+        self.assertEqual(self.context["target_paths"], ["target.py"])
+
+    def test_snapshot_metadata_reuse_is_idempotent_and_rejects_scope_changes(self):
+        self.source("target.py", "target\n")
+        self.source("related.py", "related\n")
+        self.context["target_paths"] = ["target.py"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            roots = list(pool.map(lambda _: prepare_snapshot_context(self.context), range(8)))
+        self.assertTrue(all(root == self.root for root in roots))
+        manifest = self.root / "context.json"
+        before = manifest.stat().st_ino
+        prepare_snapshot_context(self.context)
+        self.assertEqual(manifest.stat().st_ino, before)
+        self.context["follow_context"] = False
+        with self.assertRaisesRegex(ValueError, "different snapshot scope"):
+            prepare_snapshot_context(self.context)
+
+    def test_snapshot_sha256_and_explicit_wide_encoding_preserve_line_text(self):
+        self.source("wide.py", "第一行\r\nsecond\n", encoding="utf-16", algorithm="sha256")
+        store = self.store()
+        reply = store.read_file("wide.py", start_line=2)
+        self.assertEqual(reply["text"], "second\n")
+        self.assertEqual(reply["numbered_text"], "2: second\n")
 
 
 if __name__ == "__main__":

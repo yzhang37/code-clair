@@ -1,6 +1,6 @@
 #!/bin/sh
 # clarity-review-hook v1
-# Reviewer 始终审核完整暂存快照；本 hook 只决定是否采纳审核结果阻止提交。
+# commit-msg 在固定暂存版本上启动审核；前台停止等待不代表审核完成。
 # 明确的 Review-Bypass 说明可跳过任意结果，全部已知问题和未完成状态写回本次提交说明。
 set -u
 # SourceTree 的 PATH 可能不含终端中的 Python，优先使用本机已有的常见安装位置。
@@ -115,11 +115,15 @@ awk '/------------------------ >8 ------------------------/ {exit}
      !skip {print}' "$message" > "$temporary/body" || exit 2
 reason=$(sed -n 's/^Review-Bypass:[[:space:]]*//p' "$temporary/body" | sed '/^[[:space:]]*$/d' | head -n 1)
 
-ui 'Clarity: reviewing the complete staged snapshot, including .clarity itself.' >&2
-python3 "$state/engine/runner/review.py" review --target index --repo "$repo" --config "$state/config.json" > "$temporary/output" 2>&1
+ui 'Clarity: reviewing the staged snapshot; unfinished work remains available to continue.' >&2
+# Make 的显式范围选项不属于本次 Git 提交；这里始终核对固定的暂存变更。
+unset CLARITY_REVIEW_ARGS
+python3 "$state/engine/runner/review.py" review --target index --scope changes --wait 600 --repo "$repo" --config "$state/config.json" > "$temporary/output" 2>&1
 status=$?
 cat "$temporary/output"
-if [ "$status" -eq 0 ]; then
+review_status=$(sed -n 's/^CLARITY_STATUS=//p' "$temporary/output" | tail -n 1)
+# 异步启动成功也返回0；只有本次输出明确完成且无问题，才能按普通路径放行。
+if [ "$status" -eq 0 ] && [ "$review_status" = clear ]; then
     if grep -qx 'Review-Result-Begin' "$message"; then
         awk '/^Review-Result-Begin$/ {skip=1; next}
              /^Review-Result-End$/ {skip=0; next}
@@ -128,6 +132,14 @@ if [ "$status" -eq 0 ]; then
     fi
     exit 0
 fi
+if [ "$status" -eq 0 ]; then
+    status=2
+fi
+case "$review_status" in
+    running|paused|interrupted|not_run)
+        ui 'Review is not complete; its saved task can be inspected or continued. This is not a pass.' >&2
+        ;;
+esac
 if [ -z "$reason" ]; then
     ui 'This commit was blocked. To commit anyway, add a separate line to the commit message:' >&2
     ui 'Review-Bypass: your reason (one sentence is enough; no AI approval is required)' >&2
@@ -156,15 +168,38 @@ except ModuleNotFoundError:
 with open(sys.argv[1], encoding="utf-8") as source:
     result = json.load(source)
 print(tr("Review status: {v0}", v0=result["status"]))
-if result["status"] == "incomplete":
-    print(tr("Review incomplete: {v0}", v0=result["incomplete_reason"]))
-else:
+if result["status"] in {"incomplete", "running", "paused", "interrupted", "not_run"}:
+    print(tr("Review incomplete: {v0}", v0=result.get("incomplete_reason") or result.get("summary", "")))
+elif result["status"] == "issues":
     print(tr("Findings remain unresolved."))
-print(tr("Findings: {v0}", v0=len(result["findings"])))
-for issue in result["findings"]:
+findings = result["findings"]
+known = {(item.get("id"), item["path"], item["line"], item["title"]) for item in findings}
+partial = []
+if result["status"] not in {"clear", "issues"}:
+    for item in result.get("partial_findings", []):
+        key = (item.get("id"), item["path"], item["line"], item["title"])
+        if key not in known:
+            partial.append(item)
+            known.add(key)
+if findings or not partial:
+    print(tr("Findings: {v0}", v0=len(findings)))
+for issue in findings:
     print(f"- {issue['path']}:{issue['line']} [{issue['origin']}] {issue['title']}")
     print("  " + issue["reason"])
     print(tr("  Provenance: {v0}", v0=issue["origin_reason"]))
+if partial:
+    print(tr("Partial findings (verification pending): {v0}", v0=len(partial)))
+    for issue in partial:
+        print(f"- {issue['path']}:{issue['line']} [verification pending] [{issue['origin']}] {issue['title']}")
+        print("  " + issue["reason"])
+        print(tr("  Provenance: {v0}", v0=issue["origin_reason"]))
+advisories = result.get("advisories", [])
+if advisories:
+    print(tr("Advisories (outside target, non-blocking): {v0}", v0=len(advisories)))
+    for issue in advisories:
+        print(f"- {issue['path']}:{issue['line']} [advisory: outside target] [{issue['origin']}] {issue['title']}")
+        print("  " + issue["reason"])
+        print(tr("  Provenance: {v0}", v0=issue["origin_reason"]))
 PY
     else
         ui 'Review incomplete: no readable structured report was produced. Raw output follows:' || exit 2

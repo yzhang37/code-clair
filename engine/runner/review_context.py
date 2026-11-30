@@ -14,9 +14,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import sys
+import tempfile
 from threading import RLock
 
 from model_common import ModelFailure, _load_json
+from source_content import decode_source
 
 
 MAX_RESULTS = 100
@@ -32,6 +34,8 @@ VERSIONS = {"current": "current_files", "baseline": "baseline_changed_files"}
 # 分页通常连续读取同一文件；保留已核验正文和紧凑行索引，避免每页重复扫描全文。
 # 预算只约束留存项；单份超大正文独占缓存，既不另加文件门槛，也不累积多份超大文件。
 MAX_CACHED_TEXT_BYTES = 256 * 1024 * 1024
+SNAPSHOT_CONTEXT_KIND = "git-snapshot-v1"
+_SNAPSHOT_MANIFEST_LOCK = RLock()
 _LINE_END = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _LINE_END_CHARS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
@@ -112,6 +116,109 @@ def materialize_context(context, root):
     for folder in sorted(directories, key=lambda item: len(item.parts), reverse=True):
         folder.chmod(0o555)
     return manifest
+
+
+def prepare_snapshot_context(context):
+    """prepare_snapshot_context() 为已落盘的固定版本建立纯元数据清单，不读取或复制源码。
+
+    current/baseline 的原字节由快照层一次写入；首次实际读取时才核验 Git blob 身份。
+    同一任务的阶段共享清单，已存在但内容不符时拒绝复用，不把新范围混入旧任务。
+    路径筛选只决定工具可见范围；关联文件是否阻断仍由任务层按必审目标判定。
+    初始化成本随路径及元数据总长增长，不随源码字节量增长。
+    """
+    allowed = {"snapshot_root", "current_files", "baseline_changed_files", "target_paths",
+               "follow_context", "line_ranges"}
+    if not isinstance(context, dict) or set(context) - allowed:
+        raise ValueError("Invalid frozen snapshot context")
+    root = Path(context["snapshot_root"]).absolute()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Snapshot context root must be an ordinary directory")
+    follow = context.get("follow_context", True)
+    if type(follow) is not bool:
+        raise ValueError("follow_context must be a boolean")
+    targets = context.get("target_paths", [])
+    if not isinstance(targets, (list, tuple, set)):
+        raise ValueError("Snapshot target paths must be a collection")
+    targets = {_relative_path(path) for path in targets}
+    line_ranges = context.get("line_ranges", {})
+    if not isinstance(line_ranges, dict):
+        raise ValueError("Snapshot line ranges must be a path map")
+    for path, ranges in line_ranges.items():
+        _relative_path(path)
+        if not isinstance(ranges, list) or not ranges:
+            raise ValueError("Snapshot line ranges must be nonempty lists")
+        for interval in ranges:
+            if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                raise ValueError("Invalid snapshot line interval")
+            _integer(interval[0], "range start", 1)
+            _integer(interval[1], "range end", interval[0])
+    manifest = {"context_kind": SNAPSHOT_CONTEXT_KIND}
+    for version, key in VERSIONS.items():
+        provided = context.get(key, {})
+        if not isinstance(provided, dict):
+            raise ValueError("Invalid snapshot metadata map")
+        files = {}
+        for path, record in sorted(provided.items()):
+            _relative_path(path)
+            if not follow and path not in targets:
+                continue
+            if not isinstance(record, dict):
+                raise ValueError("Invalid snapshot metadata record")
+            oid = record.get("oid")
+            if not isinstance(oid, str) or len(oid) not in (40, 64) or any(char not in "0123456789abcdef" for char in oid):
+                raise ValueError("Invalid snapshot Git object identity")
+            mode = record.get("mode")
+            if mode not in ("100644", "100755", "120000", "160000"):
+                raise ValueError("Invalid snapshot Git object mode")
+            size = record.get("size", record.get("bytes", 0))
+            readable = record.get("readable", mode in ("100644", "100755"))
+            if type(readable) is not bool:
+                raise ValueError("Invalid snapshot readability")
+            if size is not None or readable:
+                _integer(size, "snapshot bytes", 0)
+            files[path] = {"view_path": version + "/" + path, "oid": oid, "mode": mode,
+                           "kind": record.get("kind", "blob"), "bytes": size, "lines": None,
+                           "readable": readable and mode in ("100644", "100755")}
+            if isinstance(record.get("reason"), str):
+                files[path]["reason"] = record["reason"]
+            if "change" in record:
+                if record["change"] not in {"added", "modified", "unchanged", "deleted"}:
+                    raise ValueError("Invalid snapshot change kind")
+                files[path]["change"] = record["change"]
+            if not follow and version == "current" and path in line_ranges:
+                files[path]["line_ranges"] = sorted([list(interval) for interval in line_ranges[path]])
+            if record.get("encoding") is not None:
+                encoding = record["encoding"]
+                if encoding not in {"utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+                                    "utf-32", "utf-32-le", "utf-32-be"}:
+                    raise ValueError("Unsupported frozen text encoding")
+                files[path]["encoding"] = encoding
+        manifest[key] = files
+    filename = root / "context.json"
+    raw = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    with _SNAPSHOT_MANIFEST_LOCK:
+        if os.path.lexists(filename):
+            with ContextStore(root)._projection_file("context.json") as (source, _):
+                existing = source.read()
+            if existing != raw:
+                raise ValueError("Frozen context manifest belongs to a different snapshot scope")
+        else:
+            # 完整写好后才发布清单，避免并行首审打开半份 JSON；任务层持有同一快照的进程锁。
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=root, prefix=".context-", delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(raw)
+                    os.fchmod(output.fileno(), 0o444)
+                os.replace(temporary, filename)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+    return root
+
+
+class _UnavailableSource(ValueError):
+    """_UnavailableSource 标记单项资料不能作为文本读取，不掩盖投影变更等真实故障。"""
 
 
 def _missing_ranges(length, intervals):
@@ -635,7 +742,9 @@ class ContextStore:
             manifest = json.loads(self._read_bytes("context.json").decode("utf-8"))
         except (UnicodeError, json.JSONDecodeError) as error:
             raise ValueError("Invalid context manifest") from error
-        if not isinstance(manifest, dict) or set(manifest) != set(VERSIONS.values()):
+        self.snapshot_context = isinstance(manifest, dict) and manifest.get("context_kind") == SNAPSHOT_CONTEXT_KIND
+        expected = set(VERSIONS.values()) | ({"context_kind"} if self.snapshot_context else set())
+        if not isinstance(manifest, dict) or set(manifest) != expected:
             raise ValueError("Invalid context manifest maps")
         self.files = {}
         for version, key in VERSIONS.items():
@@ -646,13 +755,31 @@ class ContextStore:
                 _relative_path(path)
                 if not isinstance(record, dict) or record.get("view_path") != version + "/" + path:
                     raise ValueError("Invalid context manifest view path")
-                if record.get("mode") not in ("100644", "100755") or not isinstance(record.get("oid"), str) or not record["oid"]:
+                modes = ("100644", "100755", "120000", "160000") if self.snapshot_context else ("100644", "100755")
+                if record.get("mode") not in modes or not isinstance(record.get("oid"), str) or not record["oid"]:
                     raise ValueError("Invalid context manifest file identity")
-                _integer(record.get("lines"), "manifest lines", 0)
-                _integer(record.get("bytes"), "manifest bytes", 0)
-                checksum = record.get("sha256")
-                if not isinstance(checksum, str) or len(checksum) != 64 or any(char not in "0123456789abcdef" for char in checksum):
-                    raise ValueError("Invalid context manifest checksum")
+                if not self.snapshot_context or record.get("bytes") is not None or record.get("readable"):
+                    _integer(record.get("bytes"), "manifest bytes", 0)
+                if self.snapshot_context:
+                    oid = record["oid"]
+                    if len(oid) not in (40, 64) or any(char not in "0123456789abcdef" for char in oid):
+                        raise ValueError("Invalid snapshot Git object identity")
+                    if type(record.get("readable")) is not bool or record.get("lines") is not None:
+                        raise ValueError("Invalid snapshot text metadata")
+                    if "line_ranges" in record:
+                        ranges = record["line_ranges"]
+                        if version != "current" or not isinstance(ranges, list) or not ranges:
+                            raise ValueError("Invalid snapshot line scope")
+                        for interval in ranges:
+                            if not isinstance(interval, list) or len(interval) != 2:
+                                raise ValueError("Invalid snapshot line interval")
+                            _integer(interval[0], "range start", 1)
+                            _integer(interval[1], "range end", interval[0])
+                else:
+                    _integer(record.get("lines"), "manifest lines", 0)
+                    checksum = record.get("sha256")
+                    if not isinstance(checksum, str) or len(checksum) != 64 or any(char not in "0123456789abcdef" for char in checksum):
+                        raise ValueError("Invalid context manifest checksum")
             self.files[version] = files
 
     @contextmanager
@@ -708,9 +835,10 @@ class ContextStore:
         return self.files[version]
 
     def _text(self, path, version):
-        """_text() 首次核验全文后缓存正文及行索引，每次查询仍检查同一投影身份。
+        """_text() 按需核验单份原文后缓存正文及行索引，每次查询仍检查同一投影身份。
 
-        首次必须核对完整 SHA、UTF-8 和行数；缓存命中只复用这份已验证且不可变的正文。
+        旧投影核对 SHA、UTF-8 和行数；Git 快照核对实际 blob 身份后严格解码。
+        快照里的二进制、链接或子模块只产生该项不可读结果，不影响其他路径的调查。
         每次安全打开并比较 inode、ctime、mtime、大小、模式及链接数；淘汰后仍保留首次身份，不能接纳替换文件。
         LRU 的留存预算按实际字符串和紧凑索引计算；单份超大文件独占缓存，不新增取材容量限制。
         锁只保护首次装载和缓存账目，返回的字符串及索引供各页只读使用；FastMCP 并发不会重复插入或算错预算。
@@ -720,6 +848,8 @@ class ContextStore:
         if path not in files:
             raise ValueError("Unknown context path")
         record = files[path]
+        if self.snapshot_context and not record["readable"]:
+            raise _UnavailableSource(record.get("reason", "not_text_source"))
         key = (version, path)
         with self._cache_lock, self._projection_file(record["view_path"]) as (source, metadata):
             signature = self._signature(metadata)
@@ -730,11 +860,21 @@ class ContextStore:
                 self._cache.move_to_end(key)
                 return cached[0], record, cached[1]
             raw = self._read_bytes(record["view_path"], record["bytes"], source=source)
-            if len(raw) != record["bytes"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
-                raise ValueError("Frozen context file changed")
-            text = raw.decode("utf-8")
+            if self.snapshot_context:
+                digest = hashlib.sha1() if len(record["oid"]) == 40 else hashlib.sha256()
+                digest.update(f"blob {len(raw)}\0".encode("ascii"))
+                digest.update(raw)
+                if len(raw) != record["bytes"] or digest.hexdigest() != record["oid"]:
+                    raise ValueError("Frozen context file changed")
+                text, reason = decode_source(raw)
+                if text is None:
+                    raise _UnavailableSource(reason)
+            else:
+                if len(raw) != record["bytes"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
+                    raise ValueError("Frozen context file changed")
+                text = raw.decode("utf-8")
             starts = _line_starts(text)
-            if len(starts) - 1 != record["lines"]:
+            if not self.snapshot_context and len(starts) - 1 != record["lines"]:
                 raise ValueError("Frozen context line count changed")
             if self._signature(os.fstat(source.fileno())) != signature:
                 raise ValueError("Frozen context file changed during validation")
@@ -782,6 +922,14 @@ class ContextStore:
         paths = sorted(path for path in files if path.startswith(prefix))
         page = [{"path": path, **{key: files[path][key] for key in ("view_path", "oid", "mode", "lines", "bytes")}}
                 for path in paths[offset:offset + limit]]
+        if self.snapshot_context:
+            for item in page:
+                record = files[item["path"]]
+                item.update({key: record[key] for key in ("kind", "readable")})
+                if "line_ranges" in record:
+                    item["line_ranges"] = record["line_ranges"]
+                if "change" in record:
+                    item["change"] = record["change"]
         next_offset = offset + len(page) if offset + len(page) < len(paths) else None
         self._audit("list_files", version=version, prefix=prefix, offset=offset, returned=len(page), total=len(paths))
         return {"version": version, "prefix": prefix, "files": page, "offset": offset,
@@ -800,9 +948,27 @@ class ContextStore:
         _integer(line_count, "line_count", 1, MAX_LINES)
         _integer(start_column, "start_column", 1)
         _integer(char_limit, "char_limit", 1, MAX_CHARS)
-        text, record, starts = self._text(path, version)
+        try:
+            text, record, starts = self._text(path, version)
+        except _UnavailableSource as error:
+            record = self._version(version)[path]
+            return {"version": version, "path": path, "oid": record["oid"], "mode": record["mode"],
+                    "readable": False, "reason": str(error), "text": None, "next": None}
+        ranges = record.get("line_ranges")
+        if ranges is not None:
+            interval = next((interval for interval in ranges if interval[0] <= start_line <= interval[1]), None)
+            if interval is None:
+                raise ValueError("Read starts outside selected line ranges")
+            line_count = min(line_count, interval[1] - start_line + 1)
         result = _read_reply(path, version, {**record, "text": text}, start_line, line_count, start_column, char_limit,
                              line_starts=starts)
+        if ranges is not None:
+            cursor = result["next"]
+            if cursor is not None and not any(begin <= cursor["start_line"] <= end for begin, end in ranges):
+                following = next((begin for begin, _ in ranges if begin > cursor["start_line"]), None)
+                result["next"] = {"start_line": following, "start_column": 1} if following is not None else None
+            result["truncated"] = result["next"] is not None
+            result["scope_limited"] = True
         self._audit("read_file", version=version, path=path, start_line=start_line, start_column=start_column,
                     returned_chars=len(result["text"]), truncated=result["truncated"])
         return result
@@ -820,10 +986,16 @@ class ContextStore:
         _integer(limit, "limit", 1, MAX_RESULTS)
         if not isinstance(query, str) or not query or len(query) > MAX_QUERY_CHARS or query.splitlines() != [query]:
             raise ValueError("Context search requires one nonempty bounded literal line")
-        matches, total = [], 0
+        matches, total, unreadable = [], 0, []
         for path in sorted(path for path in files if path.startswith(prefix)):
-            text, _, starts = self._text(path, version)
+            try:
+                text, record, starts = self._text(path, version)
+            except _UnavailableSource as error:
+                unreadable.append({"path": path, "reason": str(error)})
+                continue
             for number in range(1, len(starts)):
+                if "line_ranges" in record and not any(begin <= number <= end for begin, end in record["line_ranges"]):
+                    continue
                 start, end = starts[number - 1], starts[number]
                 if text[max(start, end - 2):end] == "\r\n":
                     end -= 2
@@ -844,5 +1016,9 @@ class ContextStore:
         next_offset = offset + len(matches) if offset + len(matches) < total else None
         self._audit("search", version=version, prefix=prefix, query_chars=len(query), offset=offset,
                     returned=len(matches), total=total)
-        return {"version": version, "query": query, "prefix": prefix, "matches": matches,
-                "offset": offset, "next_offset": next_offset, "total": total}
+        result = {"version": version, "query": query, "prefix": prefix, "matches": matches,
+                  "offset": offset, "next_offset": next_offset, "total": total}
+        if self.snapshot_context:
+            result["unreadable"] = unreadable[:MAX_RESULTS]
+            result["unreadable_total"] = len(unreadable)
+        return result

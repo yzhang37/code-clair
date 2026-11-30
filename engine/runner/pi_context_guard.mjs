@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const READ_FILE = "clarity_read_file";
+const LIST_FILES = "clarity_list_files";
+const SEARCH = "clarity_search";
 const executeFile = promisify(execFile);
 const TRUSTED_RUNNER = fileURLToPath(new URL("./", import.meta.url));
 const READ_CODE = `import json, sys
@@ -16,12 +18,9 @@ from review_context import ContextStore
 try:
     store = ContextStore(sys.argv[2], sys.argv[3] or None)
     params = json.load(sys.stdin)
-    if sys.argv[4] == "read_file":
-        result = store.read_file(**params)
-    elif sys.argv[4] == "record_native_read":
-        result = store.record_native_read(**params)
-    else:
+    if sys.argv[4] not in {"read_file", "list_files", "search", "record_native_read"}:
         raise ValueError("Unknown frozen context operation")
+    result = getattr(store, sys.argv[4])(**params)
 except (ValueError, TypeError, OSError, UnicodeError) as error:
     result = {"error": str(error)}
 print(json.dumps(result, ensure_ascii=False, allow_nan=False))
@@ -52,6 +51,7 @@ export default function contextGuard(pi) {
     const python = process.env.CLARITY_CONTEXT_PYTHON;
     if (!python || !isAbsolute(python)) throw new Error("Clarity managed Python is required");
     const audit = process.env.CLARITY_CONTEXT_LOG ?? "";
+    const codeJob = process.env.CLARITY_CODE_JOB === "1";
     const manifest = audit ? JSON.parse(readFileSync(join(root, "context.json"), "utf8")) : null;
     const pendingReads = new Map();
 
@@ -59,7 +59,8 @@ export default function contextGuard(pi) {
     async function queryContext(operation, params, signal) {
         const task = executeFile(python,
             ["-I", "-S", "-B", "-c", READ_CODE, TRUSTED_RUNNER, root, audit, operation],
-            { signal, timeout: 10000, maxBuffer: 256 * 1024, encoding: "utf8", shell: false });
+            { signal, timeout: codeJob ? 0 : 10000, maxBuffer: codeJob ? 4 * 1024 * 1024 : 256 * 1024,
+                encoding: "utf8", shell: false });
         // 进程退出或取消的失败由 task 交付；输入管道关闭不能另行中断 Pi 的原生工具结果。
         task.child.stdin.on("error", () => {});
         task.child.stdin.end(JSON.stringify(params));
@@ -98,11 +99,41 @@ export default function contextGuard(pi) {
         },
     });
 
+    if (codeJob) {
+        /** registerDiscovery() 复用冻结清单查询，让 Pi 自主调查而不让递归原生搜索越过选定范围。 */
+        function registerDiscovery(name, operation, label, description, properties, required = []) {
+            pi.registerTool({
+                name, label, description,
+                parameters: { type: "object", properties, required, additionalProperties: false },
+                async execute(_id, params, signal) {
+                    const result = await queryContext(operation, params, signal);
+                    return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+                },
+            });
+        }
+        const discoveryProperties = {
+            version: { type: "string", enum: ["current", "baseline"] },
+            prefix: { type: "string", maxLength: 4096 },
+            offset: { type: "integer", minimum: 0 },
+            limit: { type: "integer", minimum: 1, maximum: 100 },
+        };
+        registerDiscovery(LIST_FILES, "list_files", "List frozen source",
+            "List metadata for source available in this frozen Git version without reading file bodies. " +
+            "Use original repository-relative prefixes, current/baseline versions, and next_offset. " +
+            "A null line count means the source has not been decoded; line_ranges limits strict fragment access.",
+            discoveryProperties);
+        registerDiscovery(SEARCH, "search", "Search frozen source",
+            "Search a literal case-sensitive string in allowed frozen source. Search chooses context, " +
+            "not review targets. Results give original paths and line numbers; unreadable content is reported separately.",
+            { ...discoveryProperties, query: { type: "string", minLength: 1, maxLength: 1000 } }, ["query"]);
+    }
+
     /** guardCall() 先规范化并检查目标，再把相同绝对路径交给原生工具，越界请求只返回工具错误。 */
     pi.on("tool_call", async function guardCall(event, ctx) {
         if (event.toolName === "read") pendingReads.delete(event.toolCallId);
         // 续读工具接受原清单路径和版本，由 ContextStore 映射；不能套用原生工具的投影路径重写。
-        if (event.toolName === READ_FILE) return;
+        if (event.toolName === READ_FILE || (codeJob && [LIST_FILES, SEARCH].includes(event.toolName))) return;
+        if (codeJob) return { block: true, reason: "Use the frozen source list, search, and read tools" };
         if (!READ_ONLY_TOOLS.has(event.toolName)) {
             return { block: true, reason: "Only read-only frozen snapshot tools are enabled" };
         }

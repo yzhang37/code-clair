@@ -80,6 +80,9 @@ class MakeIntegrationTests(unittest.TestCase):
             b"all review-staged::\n",
             b"all \\\n review-engine &: dependency\n",
             b"review-respond: export NAME := value\n",
+            b"review-status:\n\t@echo owner\n",
+            b"review-resume:\n\t@echo owner\n",
+            b"review-pause:\n\t@echo owner\n",
             host_makefile(None) + b"review-rules:\n",
         ):
             with self.subTest(original=original), self.assertRaises(ValueError):
@@ -117,6 +120,31 @@ class MakeIntegrationTests(unittest.TestCase):
                     received = json.loads((root / "received.json").read_text())
                     self.assertEqual(received["response"], response)
                     self.assertEqual(received["argv"], [command, "--text-env", "CLARITY_RESPONSE"])
+                    self.assertFalse((root / "MAKE_EXECUTED").exists())
+                    self.assertFalse((root / "SHELL_EXECUTED").exists())
+
+    def test_task_routes_preserve_literal_options_without_make_or_shell_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_makefiles(root, host_makefile(None))
+            runner = root / ".clarity/engine/runner/review.py"
+            runner.parent.mkdir(parents=True)
+            runner.write_text(
+                "import json, os, pathlib, sys\n"
+                "pathlib.Path('received.json').write_text(json.dumps({"
+                "'options': os.environ.get('CLARITY_REVIEW_ARGS'), 'argv': sys.argv[1:]}))\n"
+            )
+            options = "--include 'dir with spaces/a.py' --exclude '$(shell touch MAKE_EXECUTED)' --include '`touch SHELL_EXECUTED`'"
+            routes = {"review": ["review", "--target", "working"],
+                      "review-staged": ["review", "--target", "index"],
+                      "review-status": ["status"], "review-resume": ["resume"],
+                      "review-pause": ["pause"]}
+            for target, arguments in routes.items():
+                with self.subTest(target=target):
+                    completed = self.make(root, target, "REVIEW_ARGS=" + options)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    received = json.loads((root / "received.json").read_text())
+                    self.assertEqual(received, {"options": options, "argv": arguments})
                     self.assertFalse((root / "MAKE_EXECUTED").exists())
                     self.assertFalse((root / "SHELL_EXECUTED").exists())
 

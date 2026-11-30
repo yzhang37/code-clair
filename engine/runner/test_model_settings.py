@@ -1,6 +1,7 @@
 """test_model_settings.py 核对已选 Agent 的保持、自定义 ACP 入口和依赖启动边界。"""
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import acp_runtime
 from model import ModelClient, agent_settings
-from model_common import ModelFailure, _CONTEXT_INSTRUCTIONS, _INSTRUCTIONS
+from model_common import ModelFailure, _CODE_JOB_INSTRUCTIONS, _CONTEXT_INSTRUCTIONS, _INSTRUCTIONS
 
 
 class ModelSettingsTests(unittest.TestCase):
@@ -210,6 +211,59 @@ class ModelSettingsTests(unittest.TestCase):
             self.assertNotIn("CLARITY_CONTEXT_ROOT", options["environment"])
             self.assertNotIn("CODEX_PATH", options["environment"])
 
+    def test_code_jobs_reuse_frozen_sources_without_full_projection_or_a_material_deadline(self):
+        with tempfile.TemporaryDirectory(prefix="clarity-native-code-job-") as temporary:
+            root = Path(temporary)
+            view = root / "snapshot"
+            target = view / "current/source.py"
+            target.parent.mkdir(parents=True)
+            raw = b"value = 1\n"
+            target.write_bytes(raw)
+            target.chmod(0o444)
+            before = target.stat()
+            context = {"snapshot_root": str(view), "current_files": {
+                "source.py": {"oid": hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
+                              "mode": "100644", "size": len(raw), "readable": True}},
+                "baseline_changed_files": {}, "target_paths": ["source.py"], "follow_context": True}
+            for agent in ("pi", "codex"):
+                with self.subTest(agent=agent), patch.dict(os.environ, {}, clear=True), \
+                        patch("review_context.materialize_context", side_effect=AssertionError("source recopied")), \
+                        patch("model._restore_view_permissions", side_effect=AssertionError("persistent view changed")), \
+                        patch("acp_model.AcpModel") as adapter:
+                    adapter.return_value.run.return_value = {"accepted": True}
+                    result = ModelClient({"agent": agent, "agent_command": ["adapter"], "agent_bin": "owner-pi",
+                                          "timeout": 0.001}).run(
+                        "Investigate source.py", {}, root / agent / "attempt", context=context, code_job=True)
+                    options = adapter.call_args.kwargs
+                    self.assertEqual(adapter.call_args.args[2], None)
+                    self.assertEqual(options["instructions"], _CODE_JOB_INSTRUCTIONS)
+                    self.assertEqual(options["max_feedback_turns"], 3)
+                    self.assertEqual(options["cwd"], view)
+                    self.assertTrue(options["allow_tools"])
+                    self.assertIsNone(options["reply_feedback"])
+                    self.assertEqual(options["environment"]["CLARITY_CODE_JOB"], "1")
+                    self.assertEqual(result, {"accepted": True})
+                    if agent == "pi":
+                        self.assertEqual(options["environment"]["CLARITY_PI_BINARY"], "owner-pi")
+                        self.assertIsNone(options["mcp_servers"])
+                    else:
+                        self.assertEqual(options["mcp_servers"][0]["name"], "clarity")
+            with patch("acp_model.AcpModel") as adapter:
+                adapter.return_value.run.side_effect = ModelFailure("Synthetic failed invocation")
+                with self.assertRaisesRegex(ModelFailure, "Synthetic failed"):
+                    ModelClient({"agent": "pi", "agent_command": ["adapter"]}).run(
+                        "prompt", {}, root / "failed/attempt", context=context, code_job=True)
+            self.assertEqual(target.stat().st_ino, before.st_ino)
+            self.assertEqual(target.stat().st_mode, before.st_mode)
+            self.assertEqual(target.read_bytes(), raw)
+
+    def test_code_job_without_an_explicit_frozen_view_does_not_start_an_agent(self):
+        with patch("acp_model.AcpModel") as adapter:
+            with self.assertRaisesRegex(ModelFailure, "explicit frozen snapshot"):
+                ModelClient({"agent": "pi", "agent_command": ["adapter"]}).run(
+                    "prompt", {}, Path("stage/attempt"), code_job=True)
+            adapter.assert_not_called()
+
     def test_closed_feedback_keeps_material_isolation_for_every_agent(self):
         feedback = lambda text: "Correct the response format."
         for agent in ("pi", "codex", "custom"):
@@ -221,6 +275,7 @@ class ModelSettingsTests(unittest.TestCase):
                 options = adapter.call_args.kwargs
             self.assertEqual(result, {"accepted": True})
             self.assertIs(options["reply_feedback"], feedback)
+            self.assertEqual(options["max_feedback_turns"], 1)
             self.assertFalse(options["allow_tools"])
             self.assertIsNone(options["cwd"])
             self.assertIsNone(options["mcp_servers"])
@@ -276,6 +331,65 @@ class ModelSettingsTests(unittest.TestCase):
                 self.assertIn("--no-tools", argv)
                 self.assertNotIn("--extension", argv)
                 self.assertEqual(argv[argv.index("--system-prompt") + 1], _INSTRUCTIONS)
+
+    def test_pi_code_job_entry_selects_lazy_context_tools_without_changing_provider(self):
+        import pi_entry
+
+        environment = {"CLARITY_CONTEXT_ROOT": "/frozen/context", "CLARITY_CODE_JOB": "1"}
+        with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", ["pi_entry.py"]), \
+                patch("pi_entry.os.execvpe") as execute:
+            pi_entry.main()
+            _, argv, _ = execute.call_args.args
+        self.assertEqual(argv[argv.index("--tools") + 1], "clarity_list_files,clarity_read_file,clarity_search")
+        self.assertEqual(argv[argv.index("--system-prompt") + 1], _CODE_JOB_INSTRUCTIONS)
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--provider", argv)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the Pi extension")
+    def test_pi_code_job_tools_query_the_frozen_snapshot_and_enforce_fragment_scope(self):
+        from review_context import prepare_snapshot_context
+
+        with tempfile.TemporaryDirectory(prefix="clarity-pi-code-job-") as temporary:
+            root = Path(temporary)
+            view = root / "snapshot"
+            (view / "current").mkdir(parents=True)
+            files = {}
+            for path, raw in {"target.py": b"PRIVATE_CONTEXT\nselected\nPRIVATE_CONTEXT\n",
+                              "related.py": b"PRIVATE_CONTEXT\n"}.items():
+                (view / "current" / path).write_bytes(raw)
+                files[path] = {"oid": hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest(),
+                               "mode": "100644", "size": len(raw), "readable": True}
+            prepare_snapshot_context({"snapshot_root": str(view), "current_files": files,
+                                      "target_paths": ["target.py"], "follow_context": False,
+                                      "line_ranges": {"target.py": [[2, 2]]}})
+            script = '''import guard from MODULE;
+const tools=new Map();let handler;
+guard({registerTool:tool=>tools.set(tool.name,tool),on:(event,fn)=>{if(event==="tool_call")handler=fn;}});
+if(tools.size!==3)throw Error("Expected three lazy context tools");
+async function query(name,params){
+ const decision=await handler({toolName:name,input:params},{cwd:process.env.CLARITY_CONTEXT_ROOT});
+ if(decision?.block)throw Error("Frozen context query was blocked");
+ return JSON.parse((await tools.get(name).execute("test",params,undefined)).content[0].text);
+}
+const inventory=await query("clarity_list_files",{});
+if(inventory.total!==1||inventory.files[0].path!=="target.py")throw Error("Target scope changed");
+const search=await query("clarity_search",{query:"PRIVATE_CONTEXT"});
+if(search.total!==0)throw Error("Search leaked unselected source");
+const read=await query("clarity_read_file",{path:"target.py",start_line:2});
+if(read.text!=="selected\\n"||read.next!==null)throw Error("Read leaked unselected source");
+let denied=false;
+try{await query("clarity_read_file",{path:"related.py"});}catch(error){denied=error.message.includes("Unknown context path");}
+if(!denied)throw Error("Unselected source was accessible");
+if(!(await handler({toolName:"grep",input:{path:"."}},{cwd:process.env.CLARITY_CONTEXT_ROOT}))?.block)throw Error("Native recursive tool escaped scope");
+process.stdout.write(JSON.stringify({tools:tools.size,scope:true}));
+'''.replace("MODULE", json.dumps(Path(__file__).with_name("pi_context_guard.mjs").as_uri()))
+            result = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
+                                    env=dict(os.environ, CLARITY_CODE_JOB="1", CLARITY_CONTEXT_ROOT=str(view),
+                                             CLARITY_CONTEXT_PYTHON=sys.executable,
+                                             CLARITY_CONTEXT_LOG=str(root / "access.jsonl")),
+                                    text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"tools": 3, "scope": True})
 
     @unittest.skipUnless(shutil.which("node"), "Node is needed for the native Pi extension")
     def test_pi_guard_blocks_path_escape_symlinks_and_write_tools_before_execution(self):

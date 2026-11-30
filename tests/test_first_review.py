@@ -92,7 +92,7 @@ class FirstReviewTests(unittest.TestCase):
         (hooks / 'pre-commit').write_bytes(foreign)
         original_index = self.git(self.host, 'ls-files', '--stage')
         first = self.run_command(['make', 'review'], check=False)
-        self.assertIn('BLOCK: code-review findings', first.stdout + first.stderr)
+        self.assertIn('CLARITY_STATUS=issues', first.stdout + first.stderr)
         report, directory = self.result()
         self.assertEqual(report['status'], 'issues')
         config_file = self.state / 'config.json'
@@ -109,9 +109,10 @@ class FirstReviewTests(unittest.TestCase):
         previous_config = config_file.read_bytes()
         self.run_command(['make', 'review-staged'], check=False)
         _, changed_directory = self.result()
-        inputs = json.loads((changed_directory / 'input.json').read_text())
-        self.assertEqual(inputs['basis_changes'], {})
-        self.assertEqual(set(inputs['adopted_rules']), {'.clarity/current/rules.md'})
+        inputs = json.loads((changed_directory / 'request.json').read_text())
+        self.assertEqual(set(inputs['rules']), {'.clarity/current/rules.md'})
+        self.assertEqual(inputs['rules']['.clarity/current/rules.md']['text'],
+                         'Guard empty input before indexing values.\n')
         self.assertEqual(config_file.read_bytes(), previous_config)
         self.run_command([str(self.host / '.clarity/update')])
         updated = json.loads(config_file.read_text())
@@ -123,18 +124,22 @@ class FirstReviewTests(unittest.TestCase):
         installed_hook = self.host / '.custom-hooks/nested/commit-msg'
         self.assertTrue(installed_hook.is_file())
         self.assertEqual((hooks / 'pre-commit').read_bytes(), foreign)
+        (self.host / 'legacy.py').write_text(BROKEN + '\n# Part of this staged proposal.\n')
+        self.git(self.host, 'add', 'legacy.py')
+        hook_index = self.git(self.host, 'ls-files', '--stage')
         message = self.root / 'message.txt'
         message.write_text('Commit fixture\n\nReview-Bypass: Retain all findings.\n')
         self.run_command(['sh', str(installed_hook), str(message)])
         self.assertIn('legacy.py:', message.read_text())
-        self.assertEqual(self.git(self.host, 'ls-files', '--stage'), original_index)
+        self.assertEqual(self.git(self.host, 'ls-files', '--stage'), hook_index)
         for call in self.calls():
             if call['stage'].startswith('reviewer-'):
                 self.assertEqual(call['packet']['adopted_rules']['.clarity/current/rules.md'], '1: Guard empty input before indexing values.')
-                self.assertEqual(set(call['current_files']), {'legacy.py'})
+                self.assertIn('legacy.py', call['current_files'])
+                self.assertFalse(any(path.startswith('.clarity/') for path in call['current_files']))
 
 
-    def test_saved_formal_rules_changed_during_code_review_never_publish_a_pass(self):
+    def test_saved_formal_rules_changed_during_review_do_not_replace_frozen_rules(self):
         self.fill_rules()
         self.run_command(['make', 'review'], check=False)
         config = self.set_preferences()
@@ -147,10 +152,12 @@ class FirstReviewTests(unittest.TestCase):
         self.fake.with_suffix('.json').write_text(json.dumps({'mode': 'normal', 'mutation': {
             'path': str(config_path), 'content': json.dumps(changed)}}))
         self.run_command(['make', 'review'], check=False)
-        report, _ = self.result()
+        report, directory = self.result()
         self.assertEqual(json.loads(config_path.read_text()), changed)
-        self.assertEqual(report['status'], 'incomplete')
-        self.assertIn('configuration changed', report['incomplete_reason'].lower())
+        self.assertEqual(report['status'], 'issues')
+        request = json.loads((directory / 'request.json').read_text())
+        self.assertEqual(request['rules'][path]['text'], config['basis_snapshot'][path]['text'])
+        self.assertNotEqual(request['rules'][path]['text'], changed['basis_snapshot'][path]['text'])
 
     def test_first_review_needs_no_case_directory_or_valid_case_template(self):
         self.fill_rules()
@@ -162,7 +169,7 @@ class FirstReviewTests(unittest.TestCase):
         report, directory = self.result()
         self.assertEqual(report['status'], 'issues')
         self.assertEqual({call['stage'] for call in self.calls()},
-                         {'reviewer-1', 'reviewer-2', 'cross', 'summarize'})
+                         {'reviewer-1', 'reviewer-2', 'cross', 'summary'})
         self.assertFalse((directory / 'fixtures.json').exists())
         self.assertEqual(set(json.loads((self.state / 'config.json').read_text())['basis_snapshot']),
                          {'.clarity/current/rules.md'})
@@ -191,12 +198,11 @@ class FirstReviewTests(unittest.TestCase):
         self.assertEqual(case_path.read_text(), changed)
         self.assertEqual(config_path.read_bytes(), original)
         self.assertEqual((self.host / '.git/index').read_bytes(), self.index)
-        frozen = json.loads((directory / 'input.json').read_text())
-        self.assertEqual(frozen['basis_changes'], {})
-        self.assertEqual(set(frozen['adopted_rules']), {'.clarity/current/rules.md'})
+        frozen = json.loads((directory / 'request.json').read_text())
+        self.assertEqual(set(frozen['rules']), {'.clarity/current/rules.md'})
         calls = [call for call in self.calls() if call['packet']['snapshot_id'] == report['snapshot_id']]
         self.assertEqual({call['stage'] for call in calls},
-                         {'reviewer-1', 'reviewer-2', 'reviewer-3', 'cross', 'summarize'})
+                         {'reviewer-1', 'reviewer-2', 'reviewer-3', 'cross', 'summary'})
         for call in calls:
             self.assertNotIn(case, call['current_files'])
             self.assertEqual(call['packet']['adopted_rules'], {
@@ -308,9 +314,8 @@ class FirstReviewTests(unittest.TestCase):
         self.run_command(['make', 'review'], check=False)
         self.assertEqual(json.loads((self.state / 'config.json').read_text()), config)
         _, directory = self.result()
-        inputs = json.loads((directory / 'input.json').read_text())
-        self.assertEqual(inputs['basis_changes'], {})
-        self.assertEqual(set(inputs['adopted_rules']), {'.clarity/current/rules.md'})
+        inputs = json.loads((directory / 'request.json').read_text())
+        self.assertEqual(set(inputs['rules']), {'.clarity/current/rules.md'})
 
     def test_recreated_current_waits_for_manual_adoption_and_preserves_preferences(self):
         self.fill_rules()
@@ -335,7 +340,8 @@ class FirstReviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(json.loads(config_path.read_text()), reset)
         self.assertEqual(self.calls(), calls_before)
-        self.assertEqual(self.result()[0]['status'], 'incomplete')
+        self.assertIn('CLARITY_STATUS=interrupted', result.stdout + result.stderr)
+        self.assertEqual(self.result()[0]['status'], 'issues')
         manual = self.run_command(['make', 'review'], check=False)
         self.assertNotEqual(manual.returncode, 0, manual.stdout + manual.stderr)
         self.assertEqual(self.result()[0]['status'], 'issues')
@@ -427,7 +433,7 @@ class FirstReviewTests(unittest.TestCase):
         result = self.run_command([sys.executable, str(self.host / '.clarity/engine/runner/review.py'),
                                    'review', '--target', 'HEAD', '--repo', str(other)], check=False)
         self.assertEqual(result.returncode, 2)
-        self.assertIn('belong to another worktree', result.stdout + result.stderr)
+        self.assertIn('belong to another working directory', result.stdout + result.stderr)
         self.assertEqual((self.state / 'config.json').read_bytes(), config)
 
     def test_first_review_rejects_symlinked_material_ancestors_before_adoption(self):

@@ -94,6 +94,11 @@ class DirectoryReviewTests(unittest.TestCase):
         directory = Path(markers[-1])
         return json.loads((directory / 'result.json').read_text()), directory
 
+    def snapshot(self, directory):
+        """snapshot() 回读真实任务的冻结元数据，不把旧 inline input 文件伪装成新协议。"""
+        request = json.loads((directory / 'request.json').read_text())
+        return json.loads((Path(request['snapshot_root']) / 'snapshot.json').read_text())
+
     def test_plain_directory_reviews_files_without_a_git_executable_or_repository(self):
         self.assertFalse((self.host / '.git').exists())
         self.assertIsNone(shutil.which('git', path=self.environment['PATH']))
@@ -112,10 +117,10 @@ class DirectoryReviewTests(unittest.TestCase):
         completed = self.run_command(['make', 'review'])
         result, directory = self.report(completed)
         self.assertEqual(result['status'], 'clear')
-        source = json.loads((directory / 'input.json').read_text())
+        source = self.snapshot(directory)
         self.assertEqual(set(source['files']), {'.gitignore', 'identity.py'})
-        self.assertEqual(source['excluded_paths']['dist/'], 'gitignore')
-        self.assertEqual(source['excluded_paths']['node_modules/'], 'gitignore')
+        self.assertEqual(source['options']['excluded_paths']['dist/'], 'gitignore')
+        self.assertEqual(source['options']['excluded_paths']['node_modules/'], 'gitignore')
         prompts = [call for call in self.calls() if call['method'] == 'session/prompt']
         self.assertEqual(len(prompts), 4)
         self.assertFalse(any(call['health'] for call in prompts))
@@ -162,41 +167,44 @@ class DirectoryReviewTests(unittest.TestCase):
         (self.host / 'legacy.txt').write_bytes('旧编码'.encode('gbk'))
         completed = self.run_command(['make', 'review'], check=False)
         report, directory = self.report(completed)
-        self.assertEqual(completed.returncode, 2)
-        self.assertEqual(report['status'], 'incomplete')
-        self.assertEqual(report['code_review_status'], 'clear')
-        self.assertEqual(report['covered_paths'], ['identity.py'])
-        unreviewed = report['unreviewed_files']['current']
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report['status'], 'clear')
+        self.assertEqual({item['path']: item['status'] for item in report['assessments']},
+                         {'identity.py': 'clear', 'logo.bmp': 'not_reviewable', 'legacy.txt': 'not_reviewable'})
+        unreviewed = {item['path']: item for item in report['limitations']}
         self.assertEqual(set(unreviewed), {'logo.bmp', 'legacy.txt'})
-        source = json.loads((directory / 'input.json').read_text())
-        self.assertEqual(source['unreviewed_files'], report['unreviewed_files'])
+        source = self.snapshot(directory)
+        self.assertFalse(source['files']['logo.bmp']['readable'])
+        self.assertFalse(source['files']['legacy.txt']['readable'])
         calls = [call for call in self.calls() if call['method'] == 'session/prompt']
         self.assertEqual(len(calls), 4)
         self.assertFalse(any(call['health'] for call in calls))
         for call in calls:
             if not call['health']:
-                self.assertEqual(call['packet']['unreviewed_files'], report['unreviewed_files'])
+                self.assertEqual(set(call['packet']['required_targets']), {'identity.py', 'logo.bmp', 'legacy.txt'})
                 self.assertEqual(set(call['context']['current']), {'identity.py'})
         # 未审资源虽不投影给模型，其原始字节变化仍必须使整轮快照身份改变。
         image.write_bytes(b'BM\x00\x00changed image')
         changed = self.run_command(['make', 'review'], check=False)
         next_report, _ = self.report(changed)
         self.assertNotEqual(next_report['snapshot_id'], report['snapshot_id'])
-        self.assertNotEqual(next_report['unreviewed_files']['current']['logo.bmp']['oid'], unreviewed['logo.bmp']['oid'])
-        self.assertEqual(next_report['status'], 'incomplete')
+        self.assertNotEqual(self.snapshot(self.report(changed)[1])['files']['logo.bmp']['oid'], source['files']['logo.bmp']['oid'])
+        self.assertEqual(next_report['status'], 'clear')
+        self.assertEqual({item['path'] for item in next_report['limitations']}, {'logo.bmp', 'legacy.txt'})
 
-    def test_only_unreviewed_resources_are_incomplete_without_a_model(self):
-        (self.host / 'image.bmp').write_bytes(b'BM\x00\x00resource')
+    def test_only_unreviewed_resources_record_no_text_review_without_bootstrapping_a_model(self):
+        raw = b'BM\x00\x00resource'
+        (self.host / 'image.bmp').write_bytes(raw)
         for key in ('CLARITY_AGENT', 'CLARITY_AGENT_COMMAND'):
             self.environment.pop(key, None)
         self.environment['CLARITY_PYTHON'] = str(self.root / 'must-not-bootstrap-python')
         completed = self.run_command(['make', 'review'], check=False)
         report, directory = self.report(completed)
-        self.assertEqual(completed.returncode, 2)
-        self.assertEqual(report['status'], 'incomplete')
-        self.assertEqual(report['covered_paths'], [])
-        self.assertIn('image.bmp', report['unreviewed_files']['current'])
-        self.assertEqual(json.loads((directory / 'input.json').read_text())['files'], {})
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(report['status'], 'not_run')
+        self.assertIn('image.bmp', {item['path'] for item in report['limitations']})
+        request = json.loads((directory / 'request.json').read_text())
+        self.assertEqual(request['nontext_files']['image.bmp']['oid'], 'sha256:' + hashlib.sha256(raw).hexdigest())
         self.assertFalse(self.calls())
 
     def test_bom_identified_text_keeps_raw_identity_and_has_no_unreviewed_gap(self):
@@ -206,16 +214,15 @@ class DirectoryReviewTests(unittest.TestCase):
         (self.host / 'wide.py').write_bytes(raw)
         completed = self.run_command(['make', 'review'])
         report, directory = self.report(completed)
-        source = json.loads((directory / 'input.json').read_text())
+        source = self.snapshot(directory)
         self.assertEqual(report['status'], 'clear')
         self.assertNotIn('unreviewed_files', report)
-        self.assertEqual(source['source_encodings'], {'current': {'wide.py': 'utf-16'}, 'baseline': {}})
-        self.assertEqual(source['files']['wide.py'], 'sha256:' + hashlib.sha256(raw).hexdigest())
+        self.assertEqual(source['files']['wide.py']['encoding'], 'utf-16')
+        self.assertEqual(source['files']['wide.py']['oid'], hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest())
         for call in (call for call in self.calls() if call['method'] == 'session/prompt'):
             if not call['health']:
                 self.assertEqual(call['context']['current'], {'wide.py': text})
-                self.assertEqual(call['packet']['source_encodings'], source['source_encodings'])
-                self.assertIn('does not establish', call['packet']['source_encoding_note'])
+                self.assertEqual(call['context_manifest']['current_files']['wide.py']['encoding'], 'utf-16')
 
     def test_nested_unicode_files_and_saved_preferences_are_preserved(self):
         self.fill_rules()
@@ -225,9 +232,9 @@ class DirectoryReviewTests(unittest.TestCase):
         completed = self.run_command(['make', 'review'])
         result, directory = self.report(completed)
         self.assertEqual(result['status'], 'clear')
-        source = json.loads((directory / 'input.json').read_text())
+        source = self.snapshot(directory)
         self.assertEqual(set(source['files']), {'代码 with spaces/标识.py'})
-        self.assertEqual(source['target_repository']['worktree_root'], str(self.host))
+        self.assertEqual(source['repo'], str(self.host))
         state = directory.parent.parent
         configuration = state / 'config.json'
         config = json.loads(configuration.read_text())
@@ -242,18 +249,22 @@ class DirectoryReviewTests(unittest.TestCase):
         self.assertEqual(code.read_text(), 'def identity(value):\n    return value\n')
         self.assertFalse((self.host / '.git').exists())
 
-    def test_a_changed_directory_file_cannot_reuse_the_frozen_review_result(self):
+    def test_live_directory_edits_leave_fixed_review_unchanged_and_new_review_gets_new_version(self):
         self.fill_rules()
         code = self.host / 'identity.py'
         code.write_text('def identity(value):\n    return value\n')
         changed = 'def identity(value):\n    return None\n'
         self.fake.with_suffix('.mutation.json').write_text(json.dumps({'target': str(code), 'content': changed}))
         completed = self.run_command(['make', 'review'], check=False)
-        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        result, _ = self.report(completed)
-        self.assertEqual(result['status'], 'incomplete')
-        self.assertIn('changed', result['incomplete_reason'].lower())
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        result, directory = self.report(completed)
+        self.assertEqual(result['status'], 'clear')
+        request = json.loads((directory / 'request.json').read_text())
+        self.assertEqual((Path(request['snapshot_root']) / 'current/identity.py').read_text(),
+                         'def identity(value):\n    return value\n')
         self.assertEqual(code.read_text(), changed)
+        next_result, _ = self.report(self.run_command(['make', 'review']))
+        self.assertNotEqual(next_result['snapshot_id'], result['snapshot_id'])
         self.assertFalse((self.host / '.git').exists())
 
     def test_program_update_and_current_recovery_keep_directory_review_preferences(self):
@@ -357,9 +368,9 @@ class DirectoryReviewTests(unittest.TestCase):
         result, directory = self.report(completed)
         self.assertEqual(result['status'], 'clear')
         self.assertTrue(directory.is_relative_to(parent / '.git/clarity'))
-        source = json.loads((directory / 'input.json').read_text())
-        self.assertEqual(source['target_repository']['worktree_root'], str(parent))
-        self.assertEqual(set(source['files']), {'parent_identity.py', '子 project/identity.py'})
+        source = self.snapshot(directory)
+        self.assertEqual(source['repo'], str(parent))
+        self.assertTrue({'parent_identity.py', '子 project/identity.py'} <= set(source['files']))
         configuration = directory.parent.parent / 'config.json'
         config = json.loads(configuration.read_text())
         self.assertEqual(configuration, parent_config)
@@ -371,7 +382,7 @@ class DirectoryReviewTests(unittest.TestCase):
         configuration.write_text(json.dumps(config))
         response = self.run_command(['make', 'review-respond', 'RESPONSE=Local nested response'], check=False)
         self.assertNotEqual(response.returncode, 0)
-        self.assertIn('There is no current finding for a human response', response.stdout + response.stderr)
+        self.assertIn('There is no completed code finding awaiting a response', response.stdout + response.stderr)
         self.assertFalse((configuration.parent / 'responses.json').exists())
         self.assertFalse((self.host / '.clarity/.local/responses.json').exists())
         self.assertEqual(json.loads(configuration.read_text()), config)

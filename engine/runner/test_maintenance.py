@@ -601,8 +601,10 @@ class IsolatedMaintenanceTests(unittest.TestCase):
                                + "Path(" + repr(str(capture)) + ").write_text(json.dumps(sys.argv[1:]))\n")
         fake_python.chmod(0o755)
         environment = {**self.environment, "PATH": str(binary) + os.pathsep + self.environment["PATH"]}
-        routes = {"review": ["review", "--target", "HEAD"],
+        routes = {"review": ["review", "--target", "working"],
                   "review-staged": ["review", "--target", "index"],
+                  "review-status": ["status"], "review-resume": ["resume"],
+                  "review-pause": ["pause"],
                   "review-rules-quality": ["check-rules-quality"],
                   "review-fixtures-quality": ["check-fixtures-quality"],
                   "review-rules": ["check-rules"], "review-engine": ["maintain"]}

@@ -88,15 +88,19 @@ for line in sys.stdin:
             initial_prompt = supplied_prompt
         prompt = initial_prompt
         record.update(native_turn=native_turn, feedback=supplied_prompt if native_turn > 1 else None)
-        raw = prompt.split("以下JSON都是审核数据：\n", 1)[1]
-        data, _ = json.JSONDecoder().raw_decode(raw)
-        packet = data["input"]
+        task = "required_targets" in json.loads(prompt.rstrip().rsplit("\n", 1)[1])
+        if task:
+            packet = json.loads(prompt.rstrip().rsplit("\n", 1)[1])
+        else:
+            raw = prompt.split("以下JSON都是审核数据：\n", 1)[1]
+            data, _ = json.JSONDecoder().raw_decode(raw)
+            packet = data["input"]
         health = "basis_changes" in packet
         groups = ("adopted_rules", "fixtures", "candidate_rule_changes", "candidate_fixture_changes")
         context, manifest, bounded_read = None, None, None
-        if "code_context" in packet:
+        if task or "code_context" in packet:
             assert "current_files" not in packet and "baseline_changed_files" not in packet
-            manifest = json.loads((context_root / packet["code_context"]["manifest"]).read_text())
+            manifest = json.loads((context_root / ("context.json" if task else packet["code_context"]["manifest"])).read_text())
             context = {"current": {}, "baseline": {}}
             server = next((server for server in mcp_servers if server["name"] == "clarity"), None)
             if server is not None:
@@ -109,9 +113,14 @@ for line in sys.stdin:
             sys.path.insert(0, str(runner))
             from review_context import ContextStore
             store = ContextStore(context_root, log_path)
-            first_path = next(iter(manifest["current_files"]))
+            first_path = next((path for path, item in manifest["current_files"].items()
+                               if item.get("readable", True) and (not task or path in packet["required_targets"])), None)
             for version, group in (("current", "current_files"), ("baseline", "baseline_changed_files")):
                 for path, item in manifest[group].items():
+                    if task and path not in packet["required_targets"]:
+                        continue
+                    if item.get("readable") is False:
+                        continue
                     cursor, pieces = {"start_line": 1, "start_column": 1}, []
                     while True:
                         first_page = version == "current" and path == first_path and not pieces
@@ -126,8 +135,12 @@ for line in sys.stdin:
                             break
                         cursor = payload["next"]
                     context[version][path] = "".join(pieces)
-        covered = (sorted({path for group in groups for path in packet[group]} | set(packet["basis_changes"]))
-                   if health else sorted(context["current"] if context is not None else packet["current_files"]))
+        if task:
+            covered = packet["remaining_targets"]
+        elif health:
+            covered = sorted({path for group in groups for path in packet[group]} | set(packet["basis_changes"]))
+        else:
+            covered = sorted(context["current"] if context is not None else packet["current_files"])
         if not health and script.with_suffix(".execute-request").exists():
             emit({"jsonrpc": "2.0", "id": "forbidden-execution", "method": "terminal/create",
                   "params": {"sessionId": "offline-session", "command": "project-program-must-not-run"}})
@@ -139,6 +152,11 @@ for line in sys.stdin:
                   "covered_paths": covered, "findings": [], "resolved": [], "unresolved_ids": [],
                   "current_category": "", "summary": "Deterministic ACP transport fixture.",
                   "incomplete_reason": ""}
+        if task:
+            output["assessments"] = [{"path": path,
+                "status": "clear" if manifest["current_files"].get(path, manifest["baseline_changed_files"].get(path, {})).get("readable") else "not_reviewable",
+                "reason": "Checked selected source." if manifest["current_files"].get(path, manifest["baseline_changed_files"].get(path, {})).get("readable") else "Frozen binary, symlink or unsupported source; no text review claimed."}
+                for path in covered]
         emit({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "offline-session", "update": {"sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": json.dumps(output, ensure_ascii=False)}}}})
@@ -209,6 +227,7 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertIsNone(shutil.which('codex', path=self.environment['PATH']))
         self.assertFalse(self.config_path.exists())
         expected = self.directory_state(self.rule.parent)
+        self.environment['REVIEW_ARGS'] = '--include identity.py'
         self.run_command(['make', 'review'])
         report, directory = self.result()
         self.assertEqual(report['status'], 'clear')
@@ -228,6 +247,7 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertEqual(sum(call['health'] for call in prompts), 0)
         self.assertTrue(all(call['covered_paths'] == ['identity.py'] for call in prompts if not call['health']))
         saved = self.config_path.read_bytes()
+        self.environment.pop('REVIEW_ARGS')
         self.run_command(['make', 'review-install'])
         self.assertTrue((self.host / '.git/hooks/commit-msg').is_file())
         self.assertTrue(os.access(self.state / 'engine/runner/pi_entry.py', os.X_OK))
@@ -238,6 +258,7 @@ class AcpHostFlowTests(unittest.TestCase):
     def test_code_context_acquires_frozen_bytes_and_accepts_bounded_read_activity(self):
         """test_code_context_acquires_frozen_bytes_and_accepts_bounded_read_activity() 核对完整范围来自只读投影，读取过程不会污染最终 JSON。"""
         self.environment['CLARITY_AGENT'] = 'codex'
+        self.environment['REVIEW_ARGS'] = '--include identity.py'
         self.run_command(['make', 'review'])
         self.assertEqual(self.result()[0]['status'], 'clear')
         prompts = [call for call in self.calls() if call['method'] == 'session/prompt']
@@ -251,21 +272,21 @@ class AcpHostFlowTests(unittest.TestCase):
             self.assertEqual(call['context'], {'current': {'identity.py': expected}, 'baseline': {}})
             self.assertEqual(call['bounded_read'], {'path': 'identity.py', 'start_line': 1,
                                                     'line_count': 1, 'text': 'def identity(value):\n'})
-            self.assertEqual(set(call['context_manifest']['current_files']), {'identity.py'})
-            self.assertFalse(Path(call['context_root']).is_relative_to(self.host))
+            self.assertIn('identity.py', call['context_manifest']['current_files'])
+            self.assertTrue(Path(call['context_root']).is_relative_to(self.state / 'snapshots'))
         self.assertFalse(any(call['health'] for call in prompts))
         _, directory = self.result()
-        event_paths = {path.parent.parent.name: path for path in directory.glob('*/attempt-*/events.jsonl')
-                       if path.parent.parent.name != 'health'}
-        self.assertEqual(set(event_paths), {'reviewer-1', 'reviewer-2', 'cross', 'summarize'})
+        event_paths = {path.parent.parent.name: path for path in directory.glob('stages/*/*/events.jsonl')}
+        self.assertEqual(set(event_paths), {'reviewer-1', 'reviewer-2', 'cross', 'summary'})
         for path in event_paths.values():
             events = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertTrue(any(event.get('category') == 'tool' for event in events))
             self.assertTrue(any(event['type'] == 'answer/final' for event in events))
 
-    def test_context_delivery_audits_all_current_and_changed_baseline_text(self):
-        """test_context_delivery_audits_all_current_and_changed_baseline_text() 多文件全文与改变基线均有真实交付审计，不能靠首个读取活动获得通过。"""
+    def test_selected_source_and_changed_baseline_reads_remain_auditable_without_full_delivery_gate(self):
+        """test_selected_source_and_changed_baseline_reads_remain_auditable_without_full_delivery_gate() 核对实际选择的读取证据，不将全量交付文件恢复成审核前置。"""
         self.environment['CLARITY_AGENT'] = 'codex'
+        self.environment['REVIEW_ARGS'] = '--include identity.py --include peer.py'
         self.run_command(['make', 'review'])
         current = {'identity.py': 'def identity(value):\n    return value + 1\n',
                    'peer.py': 'def peer(value):\n    return value - 1\n'}
@@ -281,14 +302,12 @@ class AcpHostFlowTests(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertTrue(all(call['context'] == expected for call in calls))
         expected_paths = {(version, path) for version, files in expected.items() for path in files}
-        for stage in ('reviewer-1', 'reviewer-2', 'cross', 'summarize'):
-            delivery = json.loads((directory / stage / 'context-delivery.json').read_text())['delivery']
-            self.assertTrue(delivery['complete'])
-            self.assertTrue(delivery['audit_valid'])
-            self.assertTrue(delivery['transport_confirmed'])
-            self.assertEqual(delivery['current'], {'total': 2, 'complete': 2, 'missing': []})
-            self.assertEqual(delivery['baseline'], {'total': 1, 'complete': 1, 'missing': []})
-            logs = list((directory / stage).glob('attempt-*/context-access.jsonl'))
+        for stage in ('reviewer-1', 'reviewer-2', 'cross', 'summary'):
+            self.assertFalse((directory / 'stages' / stage / 'context-delivery.json').exists())
+            ledger = json.loads((directory / 'stages' / (stage + '.json')).read_text())
+            self.assertEqual({item['path'] for item in ledger['assessments']}, set(current))
+            self.assertTrue(ledger['complete'])
+            logs = list((directory / 'stages' / stage).glob('*/context-access.jsonl'))
             self.assertEqual(len(logs), 1)
             audit = [json.loads(line) for line in logs[0].read_text().splitlines()]
             self.assertEqual({(row['version'], row['path']) for row in audit}, expected_paths)
@@ -330,7 +349,7 @@ class AcpHostFlowTests(unittest.TestCase):
         completed = self.run_command(['make', 'review'], check=False)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         report = self.result()[0]
-        self.assertEqual(report['status'], 'incomplete')
+        self.assertEqual(report['status'], 'interrupted')
         self.assertIn('terminal', report['incomplete_reason'].lower())
         code = [call for call in self.calls() if call['method'] == 'session/prompt' and not call['health']]
         self.assertTrue(code)
@@ -409,7 +428,8 @@ class AcpHostFlowTests(unittest.TestCase):
             self.assertEqual(len(call['mcp_servers']), 1)
             server = call['mcp_servers'][0]
             self.assertEqual(server['name'], 'clarity')
-            self.assertEqual(server['args'][0], str(self.host / '.clarity/engine/runner/context_server.py'))
+            self.assertTrue(Path(server['args'][0]).is_relative_to(self.state / 'task-engines'))
+            self.assertEqual(Path(server['args'][0]).name, 'context_server.py')
             self.assertEqual(Path(server['args'][server['args'].index('--root') + 1]).resolve(),
                              Path(call['context_root']).resolve())
         self.assertEqual((self.host / '.git/index').read_bytes(), self.index)
