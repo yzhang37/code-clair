@@ -322,6 +322,24 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
             env={**os.environ, "CLARITY_REVIEW_ARGS": "--include an-old-make-scope.py --target old-ref"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_same_session_feedback_identifies_omitted_prior_ids(self):
+        outer = self
+        seen = []
+        prior = [{"findings": [self.issue()], "assessments": []}]
+        class Repair(FakeReviewer):
+            def run(inner, prompt, schema, stage_dir, **kwargs):
+                output = super(Repair, inner).run(prompt, schema, stage_dir, **kwargs)
+                bad = copy.deepcopy(output)
+                bad.update(status="clear", findings=[], current_category="")
+                for item in bad["assessments"]:
+                    item["status"] = "clear"
+                message = kwargs["reply_feedback"](json.dumps(bad))
+                seen.append(message)
+                return output
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", prior, Repair())
+        self.assertTrue(result["complete"])
+        self.assertIn("invalid-value", seen[0])
+
 
 if __name__ == "__main__":
     unittest.main()

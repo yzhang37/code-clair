@@ -149,8 +149,8 @@ def stage_schema():
 
 def correction_feedback(candidate, errors, request, sources):
     """correction_feedback() 精确指出缺字段及原文差异，请模型重交而不自动改写引文或放宽规则。"""
-    lines = ["Return one corrected complete JSON reply under the original schema, using the SAME evidence and verdict.",
-             "Do not change source or rules, invent completion, or seek a clear verdict to fix formatting."]
+    lines = ["Return one corrected JSON object under the original schema using the SAME source evidence and semantic judgments.",
+             "A complete JSON object may report partial work. Do not change source or rules, invent completion, or seek a clear verdict."]
     lines.extend(str(error)[:800] for error in errors[:8])
     if isinstance(candidate, dict) and isinstance(candidate.get("findings"), list):
         categories = sorted({item["category"] for item in candidate["findings"] if isinstance(item, dict)
@@ -361,6 +361,13 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
                 answer = qualify_reply(validate_reply(candidate, request, snapshot, sources))
                 retain_findings(answer)
                 aggregate_assessments(progress, answer, snapshot)
+                previous = [*progress["findings"], *(f for p in prior for f in p.get("findings", []))]
+                missing = ({item["id"] for item in previous} - {item["id"] for item in answer["findings"]}
+                           - {item["id"] for item in answer["resolved"]} - set(answer["unresolved_ids"]))
+                if missing:
+                    raise Incomplete("Explicitly retain or resolve these previous finding IDs with evidence: " +
+                                     json.dumps(sorted(missing)[:24], ensure_ascii=False))
+                account_for(previous, answer)
             except (ValueError, KeyError, TypeError, Incomplete) as error:
                 return correction_feedback(candidate, [str(error)], request, sources)
             return None
