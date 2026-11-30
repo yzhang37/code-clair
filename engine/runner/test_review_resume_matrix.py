@@ -118,9 +118,10 @@ class ResumeFixture(unittest.TestCase):
                 self.assertNotIn("BLOCK", page["text"])
                 cursor = page["next"]
 
-    def matrix_case(self, left, right, *, resume_active=False):
+    def matrix_case(self, left, right, *, resume_active=False, schedule=None):
         """matrix_case() 用屏障固定两路事件与退出顺序，核对真实阶段保存和归并，不猜线程时机。"""
         lanes = {"reviewer-1": Lane(left), "reviewer-2": Lane(right)}
+        simultaneous = threading.Barrier(3) if schedule == "simultaneous" else None
         invoked = []
         owner = self
 
@@ -146,6 +147,8 @@ class ResumeFixture(unittest.TestCase):
                 lane.ready.set()
                 if not lane.release.wait(10):
                     raise RuntimeError("Matrix release barrier was not reached")
+                if simultaneous is not None:
+                    simultaneous.wait(10)
                 if lane.event == "E":
                     raise RuntimeError("Synthetic non-429 lane failure: " + name)
                 if lane.event == "V":
@@ -168,10 +171,10 @@ class ResumeFixture(unittest.TestCase):
                         self.assertEqual(saved.get("assessments"), [])
                         self.assertEqual(saved.get("investigation"), investigation())
                         self.assertEqual(lane.packets[-1]["saved_stage_progress"]["investigation"], investigation())
-                    if lane.event in {"V", "E", "Q"}:
+                    if schedule is None and lane.event in {"V", "E", "Q"}:
                         lane.release.set()
                 stopped = [name for name, lane in lanes.items() if lane.event in {"V", "E", "Q"}]
-                if stopped:
+                if schedule is None and stopped:
                     self.wait_for(lambda: all(self.result().get("stages", {}).get(name, {}).get("status")
                                              in {"paused", "interrupted"} for name in stopped),
                                   "Stopped reviewer was hidden by aggregate running")
@@ -181,12 +184,30 @@ class ResumeFixture(unittest.TestCase):
                             with patch.object(tasks.subprocess, "Popen") as spawn:
                                 tasks.launch(self.directory, 0)
                                 spawn.assert_not_called()
-                for lane in lanes.values():
-                    lane.release.set()
+                if schedule in {"r1_first", "r2_first"}:
+                    order = ("reviewer-1", "reviewer-2") if schedule == "r1_first" else ("reviewer-2", "reviewer-1")
+                    for index, name in enumerate(order):
+                        lane = lanes[name]
+                        lane.release.set()
+                        expected_status = "interrupted" if lane.event in {"V", "E"} else "paused" if lane.event == "Q" else "complete"
+                        self.wait_for(lambda name=name, status=expected_status:
+                                      self.result().get("stages", {}).get(name, {}).get("status") == status,
+                                      name + " did not publish its ordered exit")
+                        if index == 0:
+                            self.assertFalse(future.done())
+                            self.assertEqual(self.result()["status"], "running")
+                            self.assertNotIn("cross", invoked)
+                else:
+                    for lane in lanes.values():
+                        lane.release.set()
+                    if simultaneous is not None:
+                        simultaneous.wait(10)
                 result = future.result(timeout=10)
             finally:
                 for lane in lanes.values():
                     lane.release.set()
+                if simultaneous is not None:
+                    simultaneous.abort()
         expected = "interrupted" if {left, right} & {"V", "E"} else "paused" if "Q" in {left, right} else "clear"
         self.assertEqual(result["status"], expected)
         for name, lane in lanes.items():
@@ -471,6 +492,82 @@ class ResumeLifecycleTests(ResumeFixture):
 
     def test_L17_summary_resumes_its_own_investigation(self):
         self.recover_later_stage("summary")
+
+    def recover_failed_later_stage(self, target, event):
+        """recover_failed_later_stage() 先保存阶段内调查，再注入最终校验错误或异常，恢复只能接续该阶段。"""
+        calls = {}
+        def callback(name, packet, options):
+            calls[name] = calls.get(name, 0) + 1
+            if name == target and calls[name] == 1:
+                ContextStore(self.snapshot.root).read_file("large.py")
+                return reply(packet, [], status="partial", investigation=investigation())
+            if name == target and calls[name] == 2:
+                if event == "E":
+                    raise RuntimeError("Synthetic later-stage non-429 failure: " + target)
+                output = reply(packet)
+                output["snapshot_id"] = "invalid-later-stage-version"
+                return output
+            if name == target:
+                self.assertEqual(packet["saved_stage_progress"]["investigation"], investigation())
+            self.read_paths(packet["remaining_targets"])
+            return reply(packet)
+        first = tasks.execute(self.directory, lambda config: self.model(callback))
+        self.assertEqual(first["status"], "interrupted")
+        self.assertEqual(first["stages"][target]["status"], "interrupted")
+        self.assertEqual(self.saved(target)["investigation"], investigation())
+        self.assertFalse(self.saved(target)["complete"])
+        self.assertEqual(self.saved(target)["assessments"], [])
+        if target == "cross":
+            self.assertNotIn("summary", calls)
+        else:
+            self.assertTrue(self.saved("cross")["complete"])
+        first_bytes = {name: (self.directory / "stages" / (name + ".json")).read_bytes()
+                       for name in ("reviewer-1", "reviewer-2")}
+        final = tasks.execute(self.directory, lambda config: self.model(callback))
+        self.assertEqual(final["status"], "clear")
+        self.assertEqual(calls["reviewer-1"], 1)
+        self.assertEqual(calls["reviewer-2"], 1)
+        self.assertEqual(calls[target], 3)
+        self.assertEqual(calls["cross" if target == "summary" else "summary"], 1)
+        for name, body in first_bytes.items():
+            self.assertEqual((self.directory / "stages" / (name + ".json")).read_bytes(), body)
+        history = [json.loads(line) for line in (self.directory / "stage-events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(row["stage"] == target and row["status"] == "interrupted" for row in history))
+
+    def test_L16_cross_validation_failure_resumes_cross_only(self):
+        self.recover_failed_later_stage("cross", "V")
+
+    def test_L16_cross_runtime_failure_resumes_cross_only(self):
+        self.recover_failed_later_stage("cross", "E")
+
+    def test_L17_summary_validation_failure_resumes_summary_only(self):
+        self.recover_failed_later_stage("summary", "V")
+
+    def test_L17_summary_runtime_failure_resumes_summary_only(self):
+        self.recover_failed_later_stage("summary", "E")
+
+    def later_stage_partial_targets(self, target):
+        calls = {}
+        def callback(name, packet, options):
+            calls[name] = calls.get(name, 0) + 1
+            if name == target and calls[name] == 1:
+                self.read_paths(["large.py"])
+                return reply(packet, ["large.py"], status="partial")
+            if name == target:
+                self.assertEqual(packet["remaining_targets"], ["second.py"])
+                self.assertEqual(packet["saved_stage_progress"]["concluded_paths"], ["large.py"])
+            self.read_paths(packet["remaining_targets"])
+            return reply(packet)
+        self.assertEqual(tasks.execute(self.directory, lambda config: self.model(callback))["status"], "clear")
+        self.assertEqual(calls[target], 2)
+        self.assertEqual(calls["reviewer-1"], 1)
+        self.assertEqual(calls["reviewer-2"], 1)
+
+    def test_L16_cross_partial_conclusions_accumulate(self):
+        self.later_stage_partial_targets("cross")
+
+    def test_L17_summary_partial_conclusions_accumulate(self):
+        self.later_stage_partial_targets("summary")
 
     def test_L18_both_faults_remain_in_stage_records_and_summary(self):
         self.matrix_case("E", "E")
@@ -991,20 +1088,31 @@ class OrderedReviewerMatrixTests(ResumeFixture):
     pass
 
 
-def matrix_test(left, right):
+class ReviewerExitScheduleTests(ResumeFixture):
+    pass
+
+
+def matrix_test(left, right, schedule=None):
     def test(self):
-        self.matrix_case(left, right)
+        self.matrix_case(left, right, schedule=schedule)
     return test
 
 
 for case_id, events in MATRIX_CASES.items():
     setattr(OrderedReviewerMatrixTests, "test_" + case_id + "_" + "_".join(event.replace("+", "plus") for event in events),
             matrix_test(*events))
+    for schedule in ("r1_first", "r2_first", "simultaneous"):
+        setattr(ReviewerExitScheduleTests,
+                "test_" + case_id + "_" + "_".join(event.replace("+", "plus") for event in events) + "_" + schedule,
+                matrix_test(*events, schedule=schedule))
 
 
 # 记录的是可执行用例落点；原生适配器能力和真实模型验收必须另引自己的运行证据。
 CASE_TESTS = {case_id: ("OrderedReviewerMatrixTests.test_" + case_id + "_" +
-                       "_".join(event.replace("+", "plus") for event in events),)
+                       "_".join(event.replace("+", "plus") for event in events), *(
+                       "ReviewerExitScheduleTests.test_" + case_id + "_" +
+                       "_".join(event.replace("+", "plus") for event in events) + "_" + schedule
+                       for schedule in ("r1_first", "r2_first", "simultaneous")))
               for case_id, events in MATRIX_CASES.items()}
 CASE_TESTS.update({f"L{number:02}": tuple("ResumeLifecycleTests." + name for name in dir(ResumeLifecycleTests)
                                        if name.startswith(f"test_L{number:02}_")) for number in range(1, 33)})
