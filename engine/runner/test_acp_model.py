@@ -262,6 +262,12 @@ for line in sys.stdin:
                 "sessionId": "another-session", "update": {"sessionUpdate": "agent_message_chunk",
                     "content": {"type": "text", "text": "{}"}}}})
         body = '{"accepted":false}' if turn == 1 else '{"accepted":true}'
+        if mode in {"same_reply", "same_json_reformatted", "same_json_crlf"}:
+            body = '{"accepted":true}'
+            if mode == "same_json_reformatted" and turn == 2:
+                body = ' \n{\n  "accepted" : true\n}\n '
+            if mode == "same_json_crlf" and turn == 2:
+                body = ' \r\n{\r\n  "accepted" : true\r\n}\r\n '
         if mode == "schema_sequence":
             body = '{"accepted":"yes"}' if turn == 1 else '{}' if turn == 2 else '{"accepted":true}'
         if mode == "schema_forever":
@@ -275,6 +281,12 @@ for line in sys.stdin:
         for text in (body[:6], body[6:]):
             update("agent_message_chunk", content={"type": "text", "text": text})
         reply(identifier, {"stopReason": mode if mode in {"refusal", "max_tokens", "cancelled"} else "end_turn"})
+        if mode == "exit_after_answer":
+            for _ in range(200):
+                if capture.with_suffix(".accepted").exists():
+                    break
+                time.sleep(0.01)
+            sys.exit(7)
 '''
 
 
@@ -323,8 +335,11 @@ class AcpModelTests(unittest.TestCase):
         self.assertTrue(prompt.endswith("Transport-only fixture prompt"))
         self.assertEqual((stage / "output.json").read_text(), '{"accepted":true}')
         self.assertEqual((stage / "instructions.txt").read_text(), _INSTRUCTIONS)
-        for name in ("schema.json", "output.json", "events.jsonl", "stderr.log", "instructions.txt"):
+        for name in ("schema.json", "output.json", "reply-receipt.json", "events.jsonl", "stderr.log", "instructions.txt"):
             self.assertEqual((stage / name).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": 1,
+            "feedback_index": None, "feedback_accepted": False})
 
     def test_explicit_model_uses_and_confirms_advertised_config_option(self):
         self.assertEqual(self.invoke(model="fixture/selected")[0], {"accepted": True})
@@ -591,6 +606,9 @@ class AcpModelTests(unittest.TestCase):
         self.assertEqual([message["params"]["sessionId"] for message in prompts], ["feedback-session"] * 2)
         self.assertEqual(prompts[1]["params"]["prompt"], [{"type": "text", "text": feedback}])
         self.assertEqual((stage / "output.json").read_text(), '{"accepted":true}')
+        self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": 2,
+            "feedback_index": None, "feedback_accepted": False})
         events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
         self.assertEqual(sum(event["type"] == "adapter/startup" for event in events), 1)
         self.assertEqual([event["update"]["rawOutput"]["body"] for event in events
@@ -603,11 +621,78 @@ class AcpModelTests(unittest.TestCase):
         for mode, callback in (("success", None), ("no_gap", Mock(return_value=None)),
                                ("empty_feedback", Mock(return_value="")), ("blank_feedback", Mock(return_value=" \n"))):
             with self.subTest(mode=mode):
-                result, _ = self.invoke_feedback(mode, callback=callback)
+                result, stage = self.invoke_feedback(mode, callback=callback)
                 self.assertEqual(result, {"accepted": False})
                 if callback is not None:
                     callback.assert_called_once_with('{"accepted":false}')
+                self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+                    "schema": 1, "raw_path": "output.json", "final_answer_index": 1,
+                    "feedback_index": 1 if callback is not None else None,
+                    "feedback_accepted": callback is not None})
         self.assertEqual(len(self.captured_prompts()), 4)
+
+    def test_zero_feedback_budget_does_not_claim_callback_acceptance(self):
+        """test_zero_feedback_budget_does_not_claim_callback_acceptance() 区分真实首答与未执行的反馈接收。"""
+        callback = Mock(return_value=None)
+        result, stage = self.invoke_feedback(callback=callback, max_feedback_turns=0)
+        self.assertEqual(result, {"accepted": False})
+        callback.assert_not_called()
+        self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": 1,
+            "feedback_index": None, "feedback_accepted": False})
+
+    def test_repeated_json_delivery_has_its_own_turn_and_preserves_final_raw_text(self):
+        """test_repeated_json_delivery_has_its_own_turn_and_preserves_final_raw_text() 让同文与改排版重交都保留真实末答身份。"""
+        first = '{"accepted":true}'
+        for mode, final in (("same_reply", first),
+                            ("same_json_reformatted", ' \n{\n  "accepted" : true\n}\n '),
+                            ("same_json_crlf", ' \r\n{\r\n  "accepted" : true\r\n}\r\n ')):
+            with self.subTest(mode=mode):
+                callback = Mock(return_value="Return another complete reply with the same judgment.")
+                result, stage = self.invoke_feedback(mode, callback=callback)
+                self.assertEqual(result, json.loads(first))
+                callback.assert_called_once_with(first)
+                self.assertEqual((stage / "output.json").read_bytes(), final.encode("utf-8"))
+                self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+                    "schema": 1, "raw_path": "output.json", "final_answer_index": 2,
+                    "feedback_index": None, "feedback_accepted": False})
+                events = [json.loads(line) for line in (stage / "events.jsonl").read_text().splitlines()]
+                self.assertEqual([item["text"] for item in events if item["type"] == "answer/provisional"], [first])
+                self.assertEqual(events[-1]["text"], final)
+
+    def test_reused_client_does_not_assign_old_callback_identity_to_mocked_invoke(self):
+        """test_reused_client_does_not_assign_old_callback_identity_to_mocked_invoke() 核对替代调用不能继承上次真实接收。"""
+        self.server.write_text(FEEDBACK_SERVER)
+        callback = Mock(return_value=None)
+        command = [sys.executable, str(self.server), "closed_no_gap", str(self.capture)]
+        client = AcpModel(command, startup_metadata_path=("fixture", "startup"), reply_feedback=callback)
+        first = self.root / "reuse" / "first"
+        client.run("A prompt", SCHEMA, first)
+        self.assertTrue(json.loads((first / "reply-receipt.json").read_text())["feedback_accepted"])
+        raw = '\n{ "accepted" : true }\n'
+        second = self.root / "reuse" / "mocked"
+        with patch.object(client, "_invoke", new=AsyncMock(return_value=raw)):
+            self.assertEqual(client.run("A prompt", SCHEMA, second), {"accepted": True})
+        self.assertEqual((second / "output.json").read_bytes(), raw.encode("utf-8"))
+        self.assertEqual(json.loads((second / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": None,
+            "feedback_index": None, "feedback_accepted": False})
+        callback.assert_called_once()
+
+    def test_tail_process_failure_does_not_publish_an_accepted_reply_receipt(self):
+        """test_tail_process_failure_does_not_publish_an_accepted_reply_receipt() 核对已进入接收回调的答仍会被进程尾故障阻止交付。"""
+        def accept(text):
+            """accept() 在反馈确已接受后通知假服务失败退出，避免靠固定延时猜测故障先后。"""
+            self.capture.with_suffix(".accepted").write_text("accepted")
+            return None
+
+        callback = Mock(side_effect=accept)
+        with self.assertRaisesRegex(ModelFailure, "exited unsuccessfully"):
+            self.invoke_feedback("exit_after_answer", callback=callback)
+        callback.assert_called_once_with('{"accepted":false}')
+        stage = self.root / "exit_after_answer" / "attempt"
+        self.assertFalse((stage / "output.json").exists())
+        self.assertFalse((stage / "reply-receipt.json").exists())
 
     def test_bounded_feedback_corrects_two_different_schema_errors_in_one_session(self):
         import jsonschema
@@ -637,6 +722,9 @@ class AcpModelTests(unittest.TestCase):
         self.assertEqual(sum(item["type"] == "answer/feedback" for item in events), 2)
         self.assertEqual(sum(item["type"] == "adapter/startup" for item in events), 1)
         self.assertEqual(events[-1]["type"], "answer/final")
+        self.assertEqual(json.loads((stage / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": 3,
+            "feedback_index": 3, "feedback_accepted": True})
 
     def test_default_closed_feedback_still_stops_after_one_correction(self):
         callback = Mock(return_value="Correct the schema without changing the judgment.")
@@ -681,6 +769,9 @@ class AcpModelTests(unittest.TestCase):
         final_callback.assert_called_once_with('{"accepted":false}')
         self.assertEqual((self.root / "fenced_final" / "attempt" / "output.json").read_text(),
                          '```json\n{"accepted":true}\n```')
+        self.assertEqual(json.loads((self.root / "fenced_final" / "attempt" / "reply-receipt.json").read_text()), {
+            "schema": 1, "raw_path": "output.json", "final_answer_index": 2,
+            "feedback_index": None, "feedback_accepted": False})
         self.assertEqual(len(self.captured_prompts()), 4)
 
     def test_feedback_does_not_reset_startup_consumption_or_allow_third_prompt(self):
@@ -836,13 +927,15 @@ class AcpModelTests(unittest.TestCase):
         self.assertEqual(json.loads((stage / "output.json").read_text()), result)
 
     def test_existing_artifacts_are_preserved_without_starting_agent(self):
-        stage = self.root / "occupied" / "attempt"
-        stage.mkdir(parents=True)
-        (stage / "output.json").write_text("owner evidence")
-        client = AcpModel([sys.executable, str(self.server), "success", str(self.capture)])
-        with self.assertRaisesRegex(ModelFailure, "already exist"):
-            client.run("A prompt", SCHEMA, stage)
-        self.assertEqual((stage / "output.json").read_text(), "owner evidence")
+        for name in ("output.json", "reply-receipt.json"):
+            with self.subTest(name=name):
+                stage = self.root / "occupied" / name
+                stage.mkdir(parents=True)
+                (stage / name).write_text("owner evidence")
+                client = AcpModel([sys.executable, str(self.server), "success", str(self.capture)])
+                with self.assertRaisesRegex(ModelFailure, "already exist"):
+                    client.run("A prompt", SCHEMA, stage)
+                self.assertEqual((stage / name).read_text(), "owner evidence")
         self.assertFalse(self.capture.exists())
 
     def test_cleanly_exited_adapter_is_not_signalled_again(self):

@@ -26,7 +26,8 @@ from model_common import ModelFailure
 
 HOOK_MARKER = "# clarity-review-hook v1"
 HOOK_NAMES = ("pre-commit",)
-ENGINE_RUNNERS = ("review.py", "review_tasks.py", "review_snapshot.py", "model_common.py", "acp_model.py", "acp_runtime.py", "model.py", "pi_entry.py",
+# 累计台账和任务调度必须进入同一引擎摘要及安装副本，旧任务才能继续使用冻结 runner 对应的台账协议。
+ENGINE_RUNNERS = ("review.py", "review_tasks.py", "review_ledger.py", "review_snapshot.py", "model_common.py", "acp_model.py", "acp_runtime.py", "model.py", "pi_entry.py",
                   "review_context.py", "context_server.py", "pi_context_guard.mjs",
                   "directory_snapshot.py", "source_content.py", "make_integration.py", "release.py", "install.py", "rules_check.py", "rules_report.py",
                   "material_check.py", "maintenance.py", "i18n.py")

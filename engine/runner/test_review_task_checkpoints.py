@@ -3,8 +3,8 @@
 场景包括字段与总量诊断、引用局部纠错、已接受进度的故障恢复、旧问题解除的保留、轮次与完成边界，以及写入和发布故障。
 客户端替身确定性地构造、提交和修订回包，并控制故障时点；回包核验、阶段文件写入和恢复提示均经过生产代码。
 调查引用有效、新发现被保全、整包台账被接受、当前阶段已完成，是这些测试分别观察的状态。
-涉及旧 finding ID 的案例仍保护每包交代去向的现行协议，合法检查点保存不等于 D01 的发现处置累计台账。
-D01 设计仍未实现；下列 TODO 记录未来验收接点，设计链接见同目录 README。
+涉及旧 finding ID 的案例分别核对增量缺席沿用、合法反证及坏包拒收；完整发现状态矩阵见 test_review_finding_ledger.py。
+目标结论、发现处置和阶段收口分别计量，合法检查点保存不能代替有效处置或完整完成。
 测试中的规则、问题和反证文字均为协议样本，不证明真实代码存在问题或模型的语义判断正确。
 本文件也不验证真实服务连接、工具读取游标、模型会话恢复或整轮后台调度。
 """
@@ -33,7 +33,7 @@ class CheckpointTests(unittest.TestCase):
     所有样本和任务文件仅存在于本测试的临时目录，不使用宿主任务或真实模型。
     """
 
-    # TODO: D01 实现后新增只交本批发现更新的三轮矩阵，不能用现有两目标 assessment 合并冒充发现处置累计。
+    # 只交本批发现更新的三轮矩阵由 test_review_finding_ledger.py 验证，两目标 assessment 合并不代替发现处置累计。
     # 39 项待核中，首批 1–5 成立、6–8 误报后应保存 8 项结论，9–39 共 31 项保持待办，不要求重抄旧项。
     # 次批 9、11–15 成立、16 误报、10 仍调查后，应累计 15 项结论，待办准确为 10、17–39 共 24 项。
     # 第三轮交接完整待办集合并允许自主调查顺序；有界展示须另示真实总数及省略量，后来新增发现也要入账。
@@ -519,7 +519,7 @@ class CheckpointTests(unittest.TestCase):
         本例直接进入 validate_reply()，先核对合法对照，再核对每个负例的实际错误位置与具体拒绝原因。
         每例只改变与预期错误有关的数据，避免被其它检查提前挡住时仍把它当成诊断正确。
         """
-        # TODO: D01 累计接收后补已有有效结论再收到坏结构、坏引用的场景，定位错误且不覆盖旧结论。
+        # 已有有效处置后再收坏结构／坏引用，由下方 bad_followup 成对场景核对定位拒收和旧结论不变。
         # 当前只验证单包拒收；错误包不能记为新的有效结论或语义冲突，沿用旧证据也不能放过凭空 ID。
         snapshot = copy.copy(self.snapshot)
         snapshot.target_paths = ["a.py"]
@@ -583,7 +583,7 @@ class CheckpointTests(unittest.TestCase):
         首次调用只交付 a.py 的结论与调查，feedback 接受后故意抛 ModelFailure，使正常返回的保存路径无法执行。
         故障后直接检查阶段文件，再重新进入同一阶段，要求提示保留旧调查且只把 b.py 列为剩余目标。
         续作完成后合并两目标；剩余目标缩小不禁止审核员为关联取证再次读取已结论文件。
-        本例没有 finding 处置，只证明目标结论与调查的可靠保存，不证明 D01 增量发现台账已可恢复。
+        本例没有 finding 处置，只证明目标结论与调查的可靠保存；发现处置的恢复由下方解除及台账矩阵另验。
         """
         outer = self
         investigation = self.investigation()
@@ -629,15 +629,17 @@ class CheckpointTests(unittest.TestCase):
         """test_accepted_resolution_survives_adapter_failure_without_restoring_old_issue() 验证已接受的旧问题解除不会因调用失败回退。
 
         先保存旧问题并调用展示发布，再接受它的解除、a.py 无问题结论与新调查，随后让调用失败。
-        故障后核对磁盘中的处置和更新后的结论，并检查最终展示为空；恢复提示须带回解除，替身主动重交后补齐 b.py。
+        首审记录作为前序材料进入 cross，首次反证可以正常解除；故障后恢复只交 b.py，不重新交付旧解除。
         此例检查解除记录的保存与交接，不由模拟的反证文字证明业务问题确实已被推翻。
         """
         outer = self
         finding = self.finding()
         original = {
-            "assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding was retained."}],
+            "assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding was retained."},
+                            {"path": "b.py", "status": "clear", "reason": "The first reviewer concluded the other target."}],
             "findings": [finding], "resolved": [], "unresolved_ids": [finding["id"]], "round": 1,
-            "complete": False, "investigation": self.investigation("Earlier issue needs counterevidence."),
+            "complete": True, "stage": "reviewer-1", "snapshot_id": self.request["snapshot_id"],
+            "investigation": self.investigation("Earlier issue needs counterevidence."),
         }
         # 旧状态先进入阶段文件，再调用生产发布函数生成展示；解除后的磁盘与最终展示都将在故障后核对。
         tasks.save(self.directory / "stages/reviewer-1.json", original)
@@ -659,9 +661,9 @@ class CheckpointTests(unittest.TestCase):
                 raise ModelFailure("Synthetic adapter exited unsuccessfully after the accepted resolution.")
 
         with self.assertRaises(ModelFailure):
-            tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], FailingAfterResolution())
+            tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", [original], FailingAfterResolution())
         # 同时核对 finding、resolved、assessment 和调查，避免只保存“解除”却仍显示旧问题或旧目标状态。
-        saved = tasks.load(self.directory / "stages/reviewer-1.json")
+        saved = tasks.load(self.directory / "stages/cross.json")
         self.assertFalse(saved["complete"])
         self.assertEqual(saved["findings"], [])
         self.assertEqual(saved["resolved"], [resolution])
@@ -680,18 +682,17 @@ class CheckpointTests(unittest.TestCase):
                 # 旧问题不应在恢复提示中复活，解除也不能只留在磁盘而不交给后续调用。
                 outer.assertEqual(progress["findings"], [])
                 outer.assertEqual(progress["resolved"], [resolution])
-                # 本替身主动回传提示中的解除，证明显式交回后能够保留，不证明跨次调用漏交该 ID 必定被拒收。
-                # 新调用的 known_findings 不含仅已解除的 ID，且本包 resolved 替换旧值；同次调用漏项另由下方专例核对。
-                # TODO: D01 实现后另测恢复只交新项、完全不重交旧解除，累计台账仍须保留已接受处置。
-                # 已有有效结论之后再交“仍在调查”也不得自动重开该项；当前主动重交解除的样本未验证这些行为。
-                answer = outer.reply(packet["remaining_targets"], resolved=progress["resolved"])
+                # 本包完全省略旧解除；恢复后的生产累计台账须沿用它，不能要求重抄或让较早首审意见复活。
+                answer = outer.reply(packet["remaining_targets"])
                 outer.assertIsNone(options["reply_feedback"](json.dumps(answer)))
                 return answer
 
-        result = tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], Resumer())
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", [original], Resumer())
         self.assertTrue(result["complete"])
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["resolved"], [resolution])
+        self.assertEqual(tasks.ledger_counts(result["finding_ledger"])["dismissed_ids"], [finding["id"]])
+        self.assertEqual(tasks.ledger_counts(result["finding_ledger"])["conflict_ids"], [])
 
     def test_saved_complete_checkpoint_remains_reusable_after_publication_failure(self):
         """test_saved_complete_checkpoint_remains_reusable_after_publication_failure() 验证完成检查点已写入后发布失败仍能复用阶段。
@@ -737,9 +738,9 @@ class CheckpointTests(unittest.TestCase):
         结尾核对调用数、轮数和停滞数，防止重复接受被计成多轮，或最终重交同一内容被误判为没有进展。
         本例没有 finding，只验证调用轮数幂等，不验证稳定 finding 身份的完成计数幂等。
         """
-        # TODO: D01 实现后补同单元同结论重交与补充证据：保留补充、完成只计一次，并明确反馈已做项与剩余范围。
+        # 台账矩阵另核对同单元同结论重交及补充证据：保留补充、完成只计一次，反馈点名已做项与剩余范围。
         # 纯重交不能算新调查；仍在调查后取得有效结论才移出待办，完成后再报调查不能覆盖既有有效结论。
-        # TODO: 同阶段同执行单元出现相反的有效结论时，保留双方原文、理由、证据、来源与顺序，冻结该项自动反复调查。
+        # 同阶段同执行单元出现相反的有效结论时，台账保留双方原文、理由、证据、来源与顺序，冻结该项自动反复调查。
         # 不得后写覆盖或投票择一；还须验证其他项继续推进、外部复核可读完整相关交接，冲突作为明确缺口而非 clear 或程序崩溃。
         # 第三次重交任一方结论、换会话、跨轮或恢复后仍须保留冻结；后续阶段不得静默解冻，正常首次跨阶段反证另验。
         # 独立首审之间或首审成立、cross 误报是阶段隔离下的正常复核，不能借同单元冲突规则阻断。
@@ -783,7 +784,7 @@ class CheckpointTests(unittest.TestCase):
         恢复提示应没有剩余目标，客户端只正常返回空的本包台账；收口后的返回值和磁盘文件都须完整保留旧目标结论。
         因此恢复仍有一次调用，但不要求重新交付两份旧目标结论；这与 complete 已落盘后的直接复用不同。
         """
-        # TODO: D01 最终收口另测全部目标已有 assessment 但累计发现仍待核或冲突的情况，不能仅凭目标覆盖完成阶段。
+        # 全部目标已有 assessment 但累计发现仍待核或冲突，由台账矩阵另验；仅凭目标覆盖不能完成阶段。
         # 必须核对旧项和后来新增项的有效去向；冲突可停止该项自动循环，但须保留缺口，不能计为已核实完成。
         outer = self
 
@@ -823,88 +824,144 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["assessments"], saved["assessments"])
         self.assertEqual(tasks.load(self.directory / "stages/reviewer-1.json")["assessments"], saved["assessments"])
 
-    def test_rejected_followup_keeps_accepted_resolution_and_new_verified_finding(self):
-        """test_rejected_followup_keeps_accepted_resolution_and_new_verified_finding() 核对引用保全与整包接受之间的状态边界。
+    def test_delta_followup_keeps_accepted_resolution_and_accepts_new_finding(self):
+        """test_delta_followup_keeps_accepted_resolution_and_accepts_new_finding() 核对合法后包只交新项仍保留旧解除。
 
         先保存旧问题，再在同一调用中接受它的解除和 a.py 结论，随后提交带 b.py 新发现但遗漏旧 ID 处置的回包。
-        后包通过来源引用核验后可先保全新发现，却因整包漏项被拒收，不能替换先前接受的目标结论、调查和解除。
-        故障后逐项检查这些字段，并确认 prior 中的旧问题没有复活；新发现被保全不证明业务判断已被交叉证实。
-        拒收遗漏解除的后包是现行全量交接协议的回归预期，不是 D01 的增量接收验收。
+        后包通过核验后连同 b.py 结论和新调查一起接受；随后尾部失败不能撤销两批累计状态。
+        坏结构或坏引用由独立负例核对，不能以旧解除缺席冒充坏包，也不能以引用匹配证明样本文字的语义正确。
         """
         outer = self
         finding = self.finding()
         resolution = {"id": finding["id"], "reason": "Frozen counterevidence withdraws the earlier finding."}
         accepted_notes = self.investigation("The earlier issue has sufficient counterevidence.")
-        original = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding."}],
-                    "findings": [finding], "resolved": [], "unresolved_ids": [], "round": 1, "complete": False}
-        tasks.save(self.directory / "stages/cross.json", original)
+        original = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding."},
+                                    {"path": "b.py", "status": "clear", "reason": "The other target was reviewed."}],
+                    "findings": [finding], "resolved": [], "unresolved_ids": [], "round": 1, "complete": True,
+                    "stage": "reviewer-1", "snapshot_id": self.request["snapshot_id"]}
+        tasks.save(self.directory / "stages/reviewer-1.json", original)
         # 第二份发现引用真实 b.py 正文，与旧发现 ID 不同，使测试能分别观察保全新项和禁止复活旧项。
         new_finding = {**self.finding(), "id": "reviewer-2:other-value", "path": "b.py", "code_quote": "other = 1"}
 
-        class RejectedFollowup:
+        followup_notes = self.investigation("The new finding was checked against b.py.")
+
+        class DeltaFollowup:
             def run(self, prompt, schema, stage_dir, **options):
-                """run() 先保存合法解除，再交付漏掉该处置的新问题，最后模拟调用失败。"""
+                """run() 先保存合法解除，再只交付新问题，最后模拟调用失败。"""
                 accepted = outer.reply(["a.py"], incomplete_reason="b.py still needs an assessment.",
                                        resolved=[resolution], investigation=accepted_notes)
                 outer.assertIsNone(options["reply_feedback"](json.dumps(accepted)))
-                # 后包故意不交 resolved：按当前整包协议，本轮旧 ID 仍须交代，先前接受解除并未取消这项核验。
-                # 它的新发现已通过本包引用检查，生产 retain_findings() 会先保全，但其目标结论和新调查还未被接受。
-                # TODO: D01 实现后另测合法后包只更新新项仍沿用旧解除，并接受本批结论；纯缺席不再要求重抄旧处置。
-                # 坏结构或坏引用仍须拒收且不能覆盖旧有效结论；不得通过直接删本例拒收断言来宣称增量协议已实现。
-                rejected = outer.reply(["b.py"], findings=[new_finding],
-                                       incomplete_reason="The previous finding's disposition is omitted; this cross-check is not complete.",
-                                       investigation=outer.investigation("This rejected note must not replace accepted notes."))
-                feedback = options["reply_feedback"](json.dumps(rejected))
-                outer.assertIsInstance(feedback, str)
-                outer.assertIn(finding["id"], feedback)
-                # 再触发调用尾部失败，排除后续正常返回替坏包补齐台账的可能，直接观察两次交付留下的磁盘状态。
-                raise ModelFailure("Synthetic failure after rejected followup.")
+                # 后包故意不交 resolved：旧解除已接受，新包只负责自己的新发现、目标结论与调查。
+                followup = outer.reply(["b.py"], findings=[new_finding],
+                                       incomplete_reason="The cross-check still needs a final stage conclusion.",
+                                       investigation=followup_notes)
+                outer.assertIsNone(options["reply_feedback"](json.dumps(followup)))
+                raise ModelFailure("Synthetic failure after accepted delta followup.")
 
         with self.assertRaises(ModelFailure):
-            tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", [{"findings": [finding]}], RejectedFollowup())
+            tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", [original], DeltaFollowup())
         saved = tasks.load(self.directory / "stages/cross.json")
         # 旧 ID 仍明确解除，findings 只含新项；从 prior 合并新发现时不能顺便把较早的旧问题恢复。
         self.assertEqual(saved["resolved"], [resolution])
         self.assertEqual({item["id"] for item in saved["findings"]}, {new_finding["id"]})
-        # 拒收的是后包整份台账：b.py 的目标结论和后包调查均未提交，a.py 与已接受调查仍保留。
-        self.assertEqual([item["path"] for item in saved["assessments"]], ["a.py"])
-        self.assertEqual(saved["investigation"], accepted_notes)
+        self.assertEqual({item["path"] for item in saved["assessments"]}, {"a.py", "b.py"})
+        self.assertEqual(saved["investigation"], followup_notes)
+        counts = tasks.ledger_counts(saved["finding_ledger"])
+        self.assertEqual(counts["dismissed_ids"], [finding["id"]])
+        self.assertEqual(counts["confirmed_ids"], [new_finding["id"]])
+        self.assertEqual(counts["conflict_ids"], [])
         self.assertFalse(saved["complete"])
 
-    def test_final_reply_cannot_omit_a_resolution_accepted_in_the_same_call(self):
-        """test_final_reply_cannot_omit_a_resolution_accepted_in_the_same_call() 验证正常返回后的最终核验仍记得本轮旧 ID。
+    def test_bad_followup_cannot_replace_accepted_resolution_or_investigation(self):
+        """test_bad_followup_cannot_replace_accepted_resolution_or_investigation() 核对增量接收仍整包拒收坏结构与坏引文。
+
+        每个独立阶段先接受同一前序 finding 的首次解除，再只破坏新 finding 的一处引用或必填字段。
+        错包不得提交新目标、调查、发现或有效冲突；随后尾部故障也不能撤销较早已接受的解除。
+        """
+        outer = self
+        finding = self.finding()
+        resolution = {"id": finding["id"], "reason": "Frozen counterevidence withdraws the earlier finding."}
+        notes = self.investigation("Accepted counterevidence remains the current investigation.")
+        prior = [{**self.reply(self.snapshot.target_paths, findings=[finding]), "stage": "reviewer-1", "complete": True}]
+        for case in ("code_quote", "rule_quote", "missing_field"):
+            with self.subTest(case=case):
+                name = "cross-bad-" + case
+                checkpoint_path = self.directory / "stages" / (name + ".json")
+                accepted_on_disk = []
+
+                class BadFollowup:
+                    def run(self, prompt, schema, stage_dir, **options):
+                        """run() 接受合法处置后交付单点损坏的增量包，直接读盘比较拒收前后状态。"""
+                        accepted = outer.reply(["a.py"], resolved=[resolution], investigation=notes,
+                                               incomplete_reason="b.py still needs an assessment.")
+                        outer.assertIsNone(options["reply_feedback"](json.dumps(accepted)))
+                        accepted_on_disk.append(tasks.load(checkpoint_path))
+                        new_finding = {**outer.finding(), "id": "reviewer-2:new", "path": "b.py", "code_quote": "other = 1"}
+                        if case == "missing_field":
+                            del new_finding["baseline_line"]
+                        else:
+                            new_finding[case] = "This quotation does not occur in the frozen text."
+                        invalid = outer.reply(["b.py"], findings=[new_finding],
+                                              investigation=outer.investigation("Rejected notes must not replace accepted notes."),
+                                              incomplete_reason="The final stage conclusion remains.")
+                        message = options["reply_feedback"](json.dumps(invalid))
+                        outer.assertIsInstance(message, str)
+                        outer.assertIn("baseline_line" if case == "missing_field" else "b.py" if case == "code_quote" else "rules.md", message)
+                        # 比较完整读盘对象，防止只保住 resolved 却悄悄接收坏包的目标结论、调查或消息历史。
+                        outer.assertEqual(tasks.load(checkpoint_path), accepted_on_disk[0])
+                        raise ModelFailure("Synthetic tail failure after a rejected malformed followup.")
+
+                with self.assertRaises(ModelFailure):
+                    tasks.run_stage(self.directory, self.request, self.snapshot, name, "cross", prior, BadFollowup())
+                saved = tasks.load(checkpoint_path)
+                self.assertEqual(saved, accepted_on_disk[0])
+                self.assertEqual(saved["resolved"], [resolution])
+                self.assertEqual(saved["findings"], [])
+                self.assertEqual(saved["investigation"], notes)
+                self.assertEqual([item["path"] for item in saved["assessments"]], ["a.py"])
+                self.assertEqual(tasks.ledger_counts(saved["finding_ledger"])["conflict_ids"], [])
+                self.assertFalse(saved["complete"])
+
+    def test_final_delta_inherits_resolution_accepted_in_the_same_call(self):
+        """test_final_delta_inherits_resolution_accepted_in_the_same_call() 验证回调与最终返回共享累计解除，并保留正常收口边界。
 
         先通过反馈接受 a.py 的解除，再让客户端正常返回只含 b.py、没有该解除的 partial 回包。
-        调用已经返回不等于最终核验已通过；最终漏项须明确报出同一旧 ID，磁盘仍保留先前接受的解除与 a.py 结论。
-        本例保护当前旧 ID 交代约定，不在这里将它改成增量处置协议。
+        partial 可接受并保留两目标与旧解除，但仍须下一次正常非 partial 返回才完成阶段。
         """
-        # TODO: D01 实现后反馈与最终返回须共享累计处置，后包缺席不丢旧解除，同一更新不能重复累计完成数。
-        # 最终仍须核对完整累计待办的有效去向；允许只交新项不等于允许真实遗漏，当前断言继续保护旧协议。
         outer = self
         finding = self.finding()
         resolution = {"id": finding["id"], "reason": "Frozen counterevidence withdraws this finding."}
-        original = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding."}],
-                    "findings": [finding], "resolved": [], "unresolved_ids": [], "round": 1, "complete": False}
+        original = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Earlier finding."},
+                                    {"path": "b.py", "status": "clear", "reason": "The other target was reviewed."}],
+                    "findings": [finding], "resolved": [], "unresolved_ids": [], "round": 1, "complete": True,
+                    "stage": "reviewer-1", "snapshot_id": self.request["snapshot_id"]}
         tasks.save(self.directory / "stages/reviewer-1.json", original)
 
         class OmittingFinalReply:
+            calls = 0
+
             def run(self, prompt, schema, stage_dir, **options):
-                """run() 回调已接受解除，最终回包却遗漏同一处置。"""
+                """run() 回调接受解除后只返回新目标；第二次调用完成阶段，始终不重交旧解除。"""
+                self.calls += 1
+                if self.calls == 2:
+                    saved = tasks.load(outer.directory / "stages/cross.json")
+                    outer.assertFalse(saved["complete"])
+                    outer.assertEqual({item["path"] for item in saved["assessments"]}, {"a.py", "b.py"})
+                    outer.assertEqual(saved["resolved"], [resolution])
+                    return outer.reply([])
                 answer = outer.reply(["a.py"], incomplete_reason="b.py still needs an assessment.", resolved=[resolution])
                 outer.assertIsNone(options["reply_feedback"](json.dumps(answer)))
-                # 故意省略 resolved，测试最终路径是否错误地因内存中已有解除而放过同一回包的漏项。
-                return outer.reply(["b.py"], incomplete_reason="The earlier finding's disposition is missing from this final reply.")
+                return outer.reply(["b.py"], incomplete_reason="Both targets are saved; the stage conclusion remains.")
 
-        with self.assertRaises(Incomplete) as raised:
-            tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], OmittingFinalReply())
-        # 旧检查点不变也可能只是最终包因别的错误被拒收，须同时确认拒收来自旧发现去向核对且指向同一 ID。
-        self.assertIn("Explicitly retain or resolve these previous finding IDs with evidence:", str(raised.exception))
-        self.assertIn(finding["id"], str(raised.exception))
-        # 最终包的 b.py 未提交；拒收也不能撤销反馈已接受并写入磁盘的较早检查点。
-        saved = tasks.load(self.directory / "stages/reviewer-1.json")
+        client = OmittingFinalReply()
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", [original], client)
+        self.assertTrue(result["complete"])
+        self.assertEqual(client.calls, 2)
+        saved = tasks.load(self.directory / "stages/cross.json")
         self.assertEqual(saved["resolved"], [resolution])
         self.assertEqual(saved["findings"], [])
-        self.assertEqual([item["path"] for item in saved["assessments"]], ["a.py"])
+        self.assertEqual({item["path"] for item in saved["assessments"]}, {"a.py", "b.py"})
+        self.assertEqual(tasks.ledger_counts(saved["finding_ledger"])["dismissed_ids"], [finding["id"]])
 
     def test_checkpoint_write_failure_does_not_acknowledge_the_reply(self):
         """test_checkpoint_write_failure_does_not_acknowledge_the_reply() 验证检查点无法写入时不能向客户端确认接受。
@@ -913,7 +970,7 @@ class CheckpointTests(unittest.TestCase):
         客户端提交合法且无 finding 的 partial，使故障落在整份进度保存处；反馈若正常返回就立即判测试失败。
         最终要求异常传播且阶段文件不存在，本例不模拟已有文件的原子替换或真实磁盘故障。
         """
-        # TODO: D01 新增结论、解除、调查以及重复/冲突记录也须先成功落盘再确认收到，保存失败仍不能确认接受。
+        # 台账矩阵将本边界扩展到结论、解除、调查及重复／冲突：各类记录先成功落盘才确认，保存失败不能确认接受。
         outer = self
         original_save = tasks.save
         checkpoint_path = self.directory / "stages/reviewer-1.json"
@@ -945,7 +1002,7 @@ class CheckpointTests(unittest.TestCase):
         磁盘须保留新调查且阶段未完成；恢复提示只剩 b.py，补齐后进入第二轮并正常收口。
         它与写入失败的区别是已有可靠进度，与完成后发布失败的区别是恢复仍需要审核剩余目标。
         """
-        # TODO: D01 将此故障恢复矩阵扩展到累计结论、解除、重复与冲突；尾部或发布失败都不能抹去已接受状态。
+        # 台账矩阵将本边界扩展到累计结论、解除、调查、重复与冲突；尾部或发布失败都不能抹去已接受状态。
         # 从既有私有任务资料读回相关交付原文、理由、证据、来源和顺序，不能只比较合并后的最后一条记录。
         outer = self
         notes = self.investigation()

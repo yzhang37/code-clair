@@ -4,7 +4,7 @@
 确定性 ACP 夹具只验证输入、证据传输和 Git 行为，不验证真实模型的语义审核能力。
 所有目标、commit hook 和模型进程均在 TemporaryDirectory 中；不运行业务测试或联网。
 同步 review() helper 回归直接调用旧函数；真实 hook 单独使用新版 task 协议，不能混作公开 CLI 的同一份证明。
-旧全量交接通过不证明 D01 的发现累计处置、重复反馈或同阶段冲突已经实现。
+旧全量交接证明兼容调用的完整回包边界；D01 的累计处置、重复反馈和同阶段冲突由任务台账矩阵另验。
 """
 
 import hashlib
@@ -91,8 +91,9 @@ if isinstance(task_packet, dict) and "required_targets" in task_packet:
     previous = packet["prior_stage_reviews"]
     findings = []
     if previous:
-        source = previous[-1:] if stage == "summary" else previous
-        findings = [dict(item) for report in source for item in report["findings"]]
+        # 日常任务把待核证据集中在自身进度中，prior只保留来源投影；替身须读取真实交接，不能因prior省略而伪报clear。
+        # 两个独立首审的ID均保留，cross与summary按各自待核集合交付结论，旧同步分支仍使用下方完整回包协议。
+        findings = [dict(item) for item in packet["saved_stage_progress"]["findings"]]
     else:
         rule_path = next(iter(packet["adopted_rules"]))
         rule_quote = packet["adopted_rules"][rule_path].splitlines()[0].split(": ", 1)[1]
@@ -771,7 +772,7 @@ raise SystemExit(status)
 
     def test_same_session_feedback_cannot_drop_first_verified_ids(self):
         """test_same_session_feedback_cannot_drop_first_verified_ids() 补齐正文不能代替旧发现的保留或反证，原 account_for 继续拒绝漏项。"""
-        # TODO: D01 在新任务对应场景另验“本包缺席但累计台账仍存”与“最终真实漏项”的区别。
+        # 新任务的缺席沿用由 test_review_tasks 的累计保留与待核阻断配对验证，不能据此放宽本同步 helper。
         # 本例仍保护旧兼容链每包交代全部旧 ID 的约定，不能把现有拒收断言改成通过来冒充增量实现。
         self.environment["CLARITY_LANG"] = "en"
         self.install()
@@ -1110,7 +1111,7 @@ raise SystemExit(status)
 
     def test_independent_initial_inputs_then_cross_review_preserves_each_finding(self):
         """test_independent_initial_inputs_then_cross_review_preserves_each_finding() 核验双首审互不看意见，cross 沿原 ID 保留各路发现。"""
-        # TODO: D01 的新台账对应回归须保留这项独立性，不能用全局去重消掉同目标的第二份首审意见。
+        # 日常任务也按首审执行单元隔离本地 ID；台账矩阵另验同目标的第二份独立意见不会被全局去重消掉。
         # 当前四个 ID 的全量传递不证明同执行单元的重复计数或冲突冻结。
         self.write("second.py", BROKEN)
         self.git("add", "second.py")
@@ -1135,7 +1136,7 @@ raise SystemExit(status)
 
     def test_incomplete_protocols_and_unresolved_findings_never_pass(self):
         """test_incomplete_protocols_and_unresolved_findings_never_pass() 核验旧兼容协议的结构、引用、覆盖和全量去向拒收边界。"""
-        # D01 不放宽旧材料或封闭调用，也不允许凭空 unresolved；新任务的批次合并须另行实现与验收。
+        # D01 不放宽旧材料或封闭调用，也不允许凭空 unresolved；新任务的批次合并与最终累计收口由台账矩阵另验。
         self.install()
         modes = ("invalid_json", "invalid_reference", "invalid_quote", "missing_coverage",
                  "wrong_type", "model_failure", "cross_drop", "unresolved")
@@ -1195,7 +1196,7 @@ raise SystemExit(status)
 
     def test_valid_cross_resolution_is_not_restored_after_summary_failure(self):
         """test_valid_cross_resolution_is_not_restored_after_summary_failure() 有效反证撤回的问题不因后续故障复活。"""
-        # TODO: D01 的阶段台账另验本例反证去向及故障恢复；首审成立后 cross 解除是正常复核，不能当作同单元冲突冻结。
+        # 首审成立后 cross 首次解除是正常复核；任务检查点另验解除后尾部故障及恢复省略，不当作同单元冲突冻结。
         self.install()
         for mode, expected_status, expected_code in [("cross_resolved", "issues", 1),
                                                      ("summary_failure_after_resolution", "incomplete", 2)]:

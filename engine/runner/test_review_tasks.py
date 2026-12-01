@@ -1,6 +1,6 @@
-"""test_review_tasks.py 核对固定审核任务的状态、范围及现行整包交接，不调用付费模型。
+"""test_review_tasks.py 核对固定审核任务的状态、范围及累计发现交接，不调用付费模型。
 
-目标 assessment 分批合并与发现引用保全不等于 D01 的累计发现处置；D01 仍未实现，相关 TODO 是未来验收要求。
+目标 assessment 和发现处置分别断言；只交本批更新的场景不依赖 FakeReviewer 主动回填历史。
 """
 
 import argparse
@@ -24,9 +24,9 @@ class FakeReviewer:
         self.calls = 0
 
     def run(self, prompt, schema, stage_dir, **kwargs):
-        """run() 主动重交保存及前序阶段的全部发现，为现行整包协议提供确定性回包。
+        """run() 主动重交保存及前序阶段的全部发现，为完整回包兼容形状提供确定性回归。
 
-        旧发现由替身合回本包且按 ID 去重，测试通过不能证明生产端已接受只交本批更新的 D01 协议。
+        旧发现由替身合回本包且按 ID 去重，增量接收另由只交本批更新的客户端验证。
         """
         self.calls += 1
         if self.fail:
@@ -34,7 +34,7 @@ class FakeReviewer:
         packet = json.loads(prompt.rsplit("\n", 1)[1])
         paths = packet["remaining_targets"][:1] if self.partial else packet["remaining_targets"]
         findings = [item for item in (self.issue, self.advisory) if item]
-        # TODO: D01 实现后另用只交本批更新的替身验证历史状态沿用，保留本替身对现行全包协议的回归价值。
+        # 完整回包仍是合法兼容形状；下面的增量客户端不调用这里，避免替身替生产端偷偷补齐历史。
         findings.extend(item for item in packet["saved_stage_progress"]["findings"] if item not in findings)
         findings.extend(item for review in packet["prior_stage_reviews"] for item in review["findings"] if item not in findings)
         findings = list({item["id"]: item for item in findings}.values())
@@ -88,11 +88,12 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([c.calls for c in clients], [2, 2, 2, 2])
         again = tasks.execute(self.directory, factory)
         self.assertEqual(again["status"], "clear")
-        self.assertEqual([c.calls for c in clients[4:]], [0, 0, 0, 0])
+        # 整任务已终态时直接复用结果，连客户端也不再创建；不能靠创建后零调用掩盖多余调度。
+        self.assertEqual(len(clients), 4)
+        self.assertEqual([c.calls for c in clients], [2, 2, 2, 2])
 
     def test_outside_association_reports_without_blocking(self):
-        # TODO: D01 另测仅范围外发现尚未核实或存在同单元冲突时，保留完整未决说明及交付记录，仍不阻断本次必审范围。
-        # 本例只证明已有证据的范围外 finding 被投影为 advisory，不能冒充尚未实现的未决／冲突矩阵通过。
+        # 本例核对已确认的范围外 advisory；待核／冲突也不得扩大必审范围，由发现台账矩阵另验。
         result = tasks.execute(self.directory, lambda config: FakeReviewer(advisory=self.issue("outside.py")))
         self.assertEqual(result["status"], "clear")
         self.assertEqual(result["findings"], [])
@@ -183,23 +184,50 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         children[0].wait(timeout=5)
         self.assertEqual(tasks.load(self.directory / "result.json")["status"], "clear")
 
-    def test_cross_cannot_drop_previous_findings(self):
-        # 当前整包协议将本包漏旧 ID 视为漏交；本例保留这个现状，不证明生产端已经维护 D01 的累计去向。
-        # TODO: D01 另测本批缺席但累计台账仍有记录可接收，最终台账真的没有有效去向仍不得收口。
-        class Dropping(FakeReviewer):
-            def run(inner, *args, **kwargs):
-                result = super(Dropping, inner).run(*args, **kwargs)
-                result["findings"] = []
-                for item in result["assessments"]:
-                    item["status"] = "clear"
-                return result
-        calls = [0]
-        def factory(config):
-            calls[0] += 1
-            return FakeReviewer(issue=self.issue()) if calls[0] <= 2 else Dropping()
-        result = tasks.execute(self.directory, factory)
-        self.assertEqual(result["status"], "interrupted")
-        self.assertTrue(result["summary"].startswith("Incomplete:"))
+    def test_cross_delta_omission_preserves_accepted_conclusion(self):
+        """test_cross_delta_omission_preserves_accepted_conclusion() 核对已接受处置缺席于后包时仍参与最终累计收口。"""
+        outer = self
+        finding = self.issue()
+
+        class Delta:
+            def run(self, prompt, schema, stage_dir, **options):
+                accepted = FakeReviewer(issue=finding).run(prompt, schema, stage_dir)
+                accepted.update(status="partial", incomplete_reason="The final stage conclusion remains.")
+                outer.assertIsNone(options["reply_feedback"](json.dumps(accepted)))
+                # 最终只声明本次没有新增目标；旧发现既未解除也未重抄，仍必须保留为已确认问题。
+                return {**accepted, "status": "issues", "findings": [], "assessments": [],
+                        "covered_paths": [], "current_category": "", "incomplete_reason": ""}
+
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross",
+                                 [{"findings": [finding]}], Delta())
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["findings"], [finding])
+        self.assertEqual(tasks.ledger_counts(result["finding_ledger"])["confirmed_ids"], [finding["id"]])
+
+    def test_cross_omission_keeps_unreviewed_finding_pending(self):
+        """test_cross_omission_keeps_unreviewed_finding_pending() 核对省略前序意见可以保存目标进度，却不能把未核发现收成 clear。"""
+        finding = self.issue()
+
+        class Omitting:
+            def run(self, prompt, schema, stage_dir, **options):
+                packet = json.loads(prompt.rsplit("\n", 1)[1])
+                # 目标状态先与累计证据一致，排除在另一项一致性校验提前拒收；待核本身仍须阻止阶段完成。
+                return {"snapshot_id": packet["snapshot_id"], "status": "issues", "covered_paths": packet["required_targets"],
+                        "findings": [], "resolved": [], "unresolved_ids": [], "current_category": "",
+                        "summary": "No new disposition was supplied.", "incomplete_reason": "",
+                        "assessments": [{"path": path, "status": "issues" if path == finding["path"] else "clear",
+                                         "reason": "This target has been assessed; the finding still lacks a disposition."}
+                                        for path in packet["required_targets"]]}
+
+        with self.assertRaisesRegex(Exception, "Repeated partial"):
+            tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross",
+                            [{"findings": [finding]}], Omitting())
+        saved = tasks.load(self.directory / "stages/cross.json")
+        self.assertFalse(saved["complete"])
+        self.assertEqual(saved["findings"], [finding])
+        self.assertEqual(saved["unresolved_ids"], [finding["id"]])
+        self.assertEqual(tasks.ledger_counts(saved["finding_ledger"])["pending_ids"], [finding["id"]])
+        self.assertEqual({item["path"] for item in saved["assessments"]}, set(self.snapshot.target_paths))
 
     def test_unresolved_id_without_retained_evidence_cannot_clear(self):
         # 凭空 ID 没有已接受的历史证据；D01 沿用旧证据的设计不授权放过本例的悬空引用。
@@ -212,7 +240,7 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
 
     def test_revised_assessment_replaces_old_conclusion(self):
         # 目标 assessment 的合法修订与同阶段同执行单元 finding 的反向有效结论不是同一状态转换。
-        # TODO: D01 冲突验收按稳定 finding 身份另测，不能禁止本例已有的目标状态修订或正常跨阶段反证。
+        # finding 冲突按稳定身份及本阶段有效结论判断；本例只核对目标层合法修订及遗漏修订的拒收。
         old = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Old issue."}]}
         reply = {"status": "clear", "findings": [], "assessments": [
             {"path": "a.py", "status": "clear", "reason": "Counterevidence resolved it."},
@@ -222,6 +250,33 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         reply["assessments"].pop(0)
         with self.assertRaisesRegex(Exception, "Revise"):
             tasks.aggregate_assessments(old, reply, self.snapshot)
+
+    def test_assessment_revision_is_not_a_finding_conflict(self):
+        """test_assessment_revision_is_not_a_finding_conflict() 核对同阶段文件结论修订不会伪造同一发现的反向处置。"""
+        outer = self
+
+        class Revision:
+            calls = 0
+
+            def run(self, prompt, schema, stage_dir, **options):
+                self.calls += 1
+                packet = json.loads(prompt.rsplit("\n", 1)[1])
+                output = FakeReviewer(issue=outer.issue() if self.calls == 2 else None).run(prompt, schema, stage_dir)
+                if self.calls == 1:
+                    output.update(status="partial", covered_paths=["a.py"], assessments=output["assessments"][:1])
+                else:
+                    outer.assertEqual(packet["remaining_targets"], ["b.py"])
+                    # 本轮首次提出 finding；旧 a.py 的 clear 合法修订为 issues，并未对既有 finding 作相反结论。
+                    output["assessments"].append({"path": "a.py", "status": "issues", "reason": "New source evidence changes this target conclusion."})
+                    output["covered_paths"].append("a.py")
+                return output
+
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], Revision())
+        self.assertTrue(result["complete"])
+        self.assertEqual({item["path"]: item["status"] for item in result["assessments"]}, {"a.py": "issues", "b.py": "clear"})
+        counts = tasks.ledger_counts(result["finding_ledger"])
+        self.assertEqual(counts["confirmed_ids"], ["reviewer-1:invalid-value"])
+        self.assertEqual(counts["conflict_ids"], [])
 
     def test_partial_all_paths_is_not_terminal_without_stage_conclusion(self):
         class NotFinished(FakeReviewer):
@@ -257,8 +312,8 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual(result["status"], "clear")
         self.assertEqual({item["path"] for item in result["assessments"]}, {"a.py", "b.py"})
 
-    def test_accounting_failure_retains_new_verified_finding_for_resume(self):
-        # 新发现先通过引用后被保全，后包仍因整包漏旧 ID 拒收；保全不是语义成立，也不是本批结论已接受。
+    def test_delta_batch_accepts_new_finding_without_repeating_old_id(self):
+        """test_delta_batch_accepts_new_finding_without_repeating_old_id() 核对两次调用只交本批发现时累计保留两项有效处置。"""
         outer = self
         class OmittedPrior(FakeReviewer):
             def run(inner, *args, **kwargs):
@@ -266,13 +321,16 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
                 path = "a.py" if inner.calls == 1 else "b.py"
                 issue = outer.issue(path)
                 issue["id"] = "first" if inner.calls == 1 else "new-second"
-                result.update(status="partial", covered_paths=[path], findings=[issue], current_category="logic",
+                result.update(status="partial" if inner.calls == 1 else "issues", covered_paths=[path], findings=[issue], current_category="logic",
                     assessments=[{"path": path, "status": "issues", "reason": "Verified this selected source."}])
                 return result
-        with self.assertRaises(Exception):
-            tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], OmittedPrior())
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], OmittedPrior())
+        self.assertTrue(result["complete"])
         saved = tasks.load(self.directory / "stages/reviewer-1.json")
         self.assertEqual({item["id"] for item in saved["findings"]}, {"reviewer-1:first", "reviewer-1:new-second"})
+        self.assertEqual(tasks.ledger_counts(saved["finding_ledger"])["confirmed_ids"],
+                         ["reviewer-1:first", "reviewer-1:new-second"])
+        self.assertEqual({item["path"] for item in saved["assessments"]}, {"a.py", "b.py"})
         visible = tasks.load(self.directory / "result.json")["partial_findings"]
         self.assertEqual(len(visible), 2)
 
@@ -286,7 +344,7 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
 
     def test_aggregate_failure_retains_new_verified_finding(self):
         # 此处的 Contradiction 指目标聚合不一致；它未验证 D01 同一 finding 的相反有效结论冻结。
-        # TODO: D01 另测无效新包不覆盖旧有效结论，并把引用保全、有效处置与语义冲突三种状态分开验收。
+        # 第二批故意把有新发现的 b.py 声明为 clear；拒收来自真实目标矛盾，不能依赖合法的旧 ID 缺席。
         outer = self
         class Contradiction(FakeReviewer):
             def run(inner, *args, **kwargs):
@@ -295,13 +353,17 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
                 issue = outer.issue(path)
                 issue["id"] = path
                 result.update(status="partial" if inner.calls == 1 else "issues", covered_paths=[path], findings=[issue],
-                    current_category="logic", assessments=[{"path": path, "status": "issues", "reason": "Verified source evidence."}])
+                    current_category="logic", assessments=[{"path": path, "status": "issues" if inner.calls == 1 else "clear",
+                                                            "reason": "Verified source evidence."}])
                 return result
         with self.assertRaises(Exception):
             tasks.run_stage(self.directory, self.request, self.snapshot, "reviewer-1", "reviewer", [], Contradiction())
         result = tasks.load(self.directory / "stages/reviewer-1.json")
         self.assertEqual({item["path"] for item in result["findings"]}, {"a.py", "b.py"})
         self.assertFalse(result["complete"])
+        self.assertEqual(tasks.ledger_counts(result["finding_ledger"])["confirmed_ids"], ["reviewer-1:a.py"])
+        self.assertEqual(tasks.ledger_counts(result["finding_ledger"])["pending_ids"], ["reviewer-1:b.py"])
+        self.assertEqual([item["path"] for item in result["assessments"]], ["a.py"])
 
     def test_only_binary_targets_do_not_claim_code_approval_or_call_agent(self):
         (self.repo / "image.bmp").write_bytes(b"BM\0binary")
@@ -415,25 +477,42 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
             env={**os.environ, "CLARITY_REVIEW_ARGS": "--include an-old-make-scope.py --target old-ref"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_same_session_feedback_identifies_omitted_prior_ids(self):
-        # 当前反馈定位漏项后由替身重交全包收口；这仍是现行协议，不是只交本批更新的验收。
-        # TODO: D01 另测同结论重交明确指出已做项与剩余范围，纯缺席沿用旧状态，纯重复不算新完成。
+    def test_feedback_identifies_duplicate_and_actual_pending_ids(self):
+        """test_feedback_identifies_duplicate_and_actual_pending_ids() 核对同结论重交指向已做项和真实待核项，而不要求重抄历史。"""
         outer = self
         seen = []
-        prior = [{"findings": [self.issue()], "assessments": []}]
-        class Repair(FakeReviewer):
-            def run(inner, prompt, schema, stage_dir, **kwargs):
-                output = super(Repair, inner).run(prompt, schema, stage_dir, **kwargs)
-                bad = copy.deepcopy(output)
-                bad.update(status="clear", findings=[], current_category="")
-                for item in bad["assessments"]:
-                    item["status"] = "clear"
-                message = kwargs["reply_feedback"](json.dumps(bad))
-                seen.append(message)
+        first = self.issue()
+        second = {**self.issue("b.py"), "id": "second"}
+        prior = [{"findings": [first, second], "assessments": []}]
+
+        class Delta:
+            calls = 0
+
+            def run(self, prompt, schema, stage_dir, **options):
+                self.calls += 1
+                finding = first if self.calls == 1 else second
+                output = {"snapshot_id": outer.request["snapshot_id"], "status": "partial" if self.calls == 1 else "issues",
+                          "covered_paths": [finding["path"]], "findings": [finding], "resolved": [], "unresolved_ids": [],
+                          "current_category": "logic", "summary": "Checked this batch against the frozen source.",
+                          "incomplete_reason": "The second finding remains." if self.calls == 1 else "",
+                          "assessments": [{"path": finding["path"], "status": "issues", "reason": "Verified this finding."}]}
+                if self.calls == 1:
+                    self.accepted = copy.deepcopy(output)
+                else:
+                    # 跨调用重交旧有效结论，必须保存相关交付，但不能重新算成完成或新调查。
+                    seen.append(options["reply_feedback"](json.dumps(self.accepted)))
                 return output
-        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", prior, Repair())
+
+        result = tasks.run_stage(self.directory, self.request, self.snapshot, "cross", "cross", prior, Delta())
         self.assertTrue(result["complete"])
-        self.assertIn("invalid-value", seen[0])
+        self.assertIn("Already handled IDs", seen[0])
+        self.assertIn(first["id"], seen[0])
+        self.assertIn("Remaining pending IDs", seen[0])
+        self.assertIn(second["id"], seen[0])
+        counts = tasks.ledger_counts(result["finding_ledger"])
+        self.assertEqual(counts["confirmed_ids"], [first["id"], second["id"]])
+        self.assertEqual(counts["pending_ids"], [])
+        self.assertEqual(counts["duplicate_count"], 1)
 
 
 if __name__ == "__main__":

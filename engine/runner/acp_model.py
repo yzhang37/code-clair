@@ -350,6 +350,7 @@ class AcpModel:
         self.startup_metadata_path = startup_metadata_path
         self.reply_feedback = reply_feedback
         self.max_feedback_turns = max_feedback_turns
+        self._reply_receipt = None
         if session_dir is not None and (not allow_tools or cwd is None):
             raise ValueError("Persistent review sessions require an explicit frozen context")
         self.session_dir = Path(session_dir).absolute() if session_dir is not None else None
@@ -422,6 +423,7 @@ class AcpModel:
         反馈不会授予工具权限，封闭材料核对可重交回答而不必开放额外资料或重启审核。
         最后正文仍交由原有 JSON、结构及调用方核验决定结果，不把反馈发出当成缺口已补齐。
         原样进入会话只证明文本被传递，不证明模型已经注意、理解或完成所要求的纠正。
+        末答收据仅绑定真实回合及该答的回调接收事实，不能按正文相等把下一次交付当成同一条消息。
         """
         from acp import PROTOCOL_VERSION, RequestError, connect_to_agent
         from acp.schema import ClientCapabilities, Implementation, McpServerStdio, TextContentBlock
@@ -490,6 +492,8 @@ class AcpModel:
             # 首答之外最多再发 max_feedback_turns 次纠错，边界由调用方选择，避免同一调用无限往返。
             # 这不是外层 run_stage() 的 partial 调查循环，也不是首审、交叉复核和汇总之间的消息通道。
             turns = 1 + self.max_feedback_turns if self.reply_feedback is not None else 1
+            # 回调序号定位调用方已接收的记录；另存真实回合号，预算尾答不能借用前答的接收身份。
+            feedback_count = 0
             for turn in range(turns):
                 # 只重置本轮正文；会话、已消费的启动通知与违规事实不能因反馈而重新开始。
                 client.parts = []
@@ -510,9 +514,12 @@ class AcpModel:
                 if process.returncode not in (None, 0):
                     raise ModelFailure("ACP agent exited unsuccessfully")
                 text = "".join(client.parts)
+                feedback_index, feedback_accepted = None, False
                 # 最后一答没有剩余重交预算，因此不再调用反馈回调；返回后仍须由外层执行原文、台账和完成条件核验。
                 # 前面的回调接受或拒收不能替最后一答背书，也不能保证某份逐目标进度已经持久保存。
                 if self.reply_feedback is not None and turn < self.max_feedback_turns:
+                    feedback_count += 1
+                    feedback_index = feedback_count
                     feedback = self.reply_feedback(text)
                     if feedback is not None and not isinstance(feedback, str):
                         raise ModelFailure("ACP reply feedback must be text or null")
@@ -525,8 +532,11 @@ class AcpModel:
                         # 不改写调用方诊断，也不重新附加整份任务包；已有指令、工具及证据仍依赖同一原生会话的保留。
                         request = feedback
                         continue
+                    feedback_accepted = True
                 # 无需继续反馈或预算耗尽时只收取本次最后正文；合法 JSON、语义完成与审核通过仍由后续核验分别判断。
                 client.record("answer/final", message_id=client.message_id, text=text)
+                self._reply_receipt = {"final_answer_index": turn + 1, "feedback_index": feedback_index,
+                                       "feedback_accepted": feedback_accepted}
                 return text
         finally:
             with contextlib.suppress(Exception):
@@ -559,7 +569,10 @@ class AcpModel:
         两种模式均不声明宿主文件或终端能力，Agent 自身的工具配置和访问边界仍由启动层约束。
         进程结束、协议回合完成、结构合法分别核对；任何一项不足都不转换成审核通过。
         最终schema违规只形成安全的具体拒收原因，不增加重交次数；其它故障保留各自既有路径。
+        原答落盘后另存私有收据，供调用方复用已接收的同一条回调消息；未经过_exchange()的替代调用不推定回合或接收。
         """
+        # 同一实例可服务不同阶段；上次末答的身份不能替未完成或替代的本次调用背书。
+        self._reply_receipt = None
         if not isinstance(prompt, str) or not prompt.strip() or not isinstance(schema, dict):
             raise ModelFailure("ACP review needs a nonempty prompt and an object schema")
         try:
@@ -571,7 +584,7 @@ class AcpModel:
         stage_dir = Path(stage_dir).resolve()
         try:
             stage_dir.mkdir(parents=True, exist_ok=True)
-            names = ("schema.json", "output.json", "events.jsonl", "stderr.log", "instructions.txt")
+            names = ("schema.json", "output.json", "reply-receipt.json", "events.jsonl", "stderr.log", "instructions.txt")
             if any((stage_dir / name).exists() or (stage_dir / name).is_symlink() for name in names):
                 raise ModelFailure("ACP stage artifacts already exist; use a fresh stage directory")
             for name, content in (("schema.json", json.dumps(schema, ensure_ascii=False, allow_nan=False)),
@@ -598,6 +611,14 @@ class AcpModel:
             with (stage_dir / "output.json").open("x", encoding="utf-8") as output:
                 os.chmod(output.name, 0o600)
                 output.write(text)
+            receipt = {"schema": 1, "raw_path": "output.json", "final_answer_index": None,
+                       "feedback_index": None, "feedback_accepted": False}
+            if self._reply_receipt is not None:
+                receipt.update(self._reply_receipt)
+            # 只有_invoke()正常返回且原答已保存才交接身份；尾部进程故障不能留下已接受的最终交付收据。
+            with (stage_dir / "reply-receipt.json").open("x", encoding="utf-8") as output:
+                os.chmod(output.name, 0o600)
+                json.dump(receipt, output, ensure_ascii=False, allow_nan=False)
             result = _load_json(text)
             if not isinstance(result, dict):
                 raise ModelFailure("ACP final output must be a JSON object")

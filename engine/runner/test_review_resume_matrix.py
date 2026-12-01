@@ -1,7 +1,7 @@
 """test_review_resume_matrix.py() 用临时多页源码、确定性模型及事件屏障核验固定版本续审，不调用真实账户。
 
-现有矩阵覆盖目标 assessment、调查检查点与阶段恢复；reply() 默认没有 findings，不能据此认定发现处置已累计。
-D01 的分批发现台账、同单元重复与有效反向结论冲突仍待实现，现有用例和断言继续保护当前协议。
+本矩阵覆盖目标 assessment、调查检查点与阶段恢复；reply() 默认没有 findings，发现处置另由 test_review_finding_ledger.py 核验。
+D01 的发现状态与目标覆盖分别统计，同单元重复及有效反向结论冲突不能从目标数量推定。
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -341,7 +341,7 @@ class ResumeLifecycleTests(ResumeFixture):
         self.matrix_case("E", "R", resume_active=True)
 
     def test_L08_resume_uses_frozen_a_and_saved_investigation(self):
-        # TODO: D01 在固定版本恢复场景中另验发现台账身份；不能把新版本或其他审核执行单元的结论混入旧任务。
+        # 发现台账矩阵另验固定版本和执行单元身份；新版本或其他审核执行单元的结论不能混入旧任务。
         # 当前用例证明冻结源码与调查续作，不覆盖已接受处置、重复／冲突记录的版本隔离。
         self.paused_investigation()
         before = (self.directory / "request.json").read_bytes()
@@ -557,7 +557,7 @@ class ResumeLifecycleTests(ResumeFixture):
 
     def later_stage_partial_targets(self, target):
         """later_stage_partial_targets() 核验 cross／summary 的目标结论分批合并和首审复用，样本没有发现处置。"""
-        # TODO: D01 另补首审结论经 cross 反证解除的阶段台账场景，保留原 ID 去向和各阶段来源。
+        # 发现台账矩阵另验首审经 cross 首次反证解除，原 ID 去向和各阶段来源均保留。
         # 首审成立而 cross 判误报是正常复核，不能用同阶段同执行单元的冲突规则禁止反证。
         calls = {}
         def callback(name, packet, options):
@@ -590,7 +590,7 @@ class ResumeLifecycleTests(ResumeFixture):
 
     def test_L19_repeated_assessment_does_not_count_as_new_target(self):
         """test_L19_repeated_assessment_does_not_count_as_new_target() 核对按路径累计目标数，不能证明 finding 的完成数去重。"""
-        # TODO: D01 另验同单元同稳定 ID 重交相同有效结论时保留补充记录，但不重复计完成数。
+        # 发现台账矩阵另验同单元同稳定 ID 重交相同有效结论时保留补充记录，但不重复计完成数。
         # 反馈须指出已做项与剩余项，并区分完整待办集合、展示预览和实际总数。
         calls = []
         def callback(packet, stage_dir, options):
@@ -612,7 +612,7 @@ class ResumeLifecycleTests(ResumeFixture):
 
     def test_L20_all_assessments_partial_can_finish_stage_without_new_target(self):
         """test_L20_all_assessments_partial_can_finish_stage_without_new_target() 核验全目标已存的 partial 仍须后续收口，样本没有 findings。"""
-        # TODO: D01 最终收口还须核对全部累计待核发现的有效去向；目标齐全不能代替发现处置完成。
+        # 最终收口还须核对全部累计待核发现的有效去向；台账矩阵另验目标齐全不能代替发现处置完成。
         # 状态不明／冲突可报告缺口并停止该项自动循环，但不能计为 clear 或已核实完成。
         count = 0
         def callback(packet, stage_dir, options):
@@ -634,10 +634,10 @@ class ResumeLifecycleTests(ResumeFixture):
 
         这证明证据保全，不证明发现的真实语义成立，也不证明只交本批变化已被接受。
         """
-        # TODO: D01 补39项分批处置：首批8项得结论后剩31项，次批再交7项有效结论、10仍调查。
+        # 发现台账矩阵使用39项分批处置：首批8项得结论后剩31项，次批再交7项有效结论、10仍调查。
         # 累计15项有结论，待核为10与17–39共24项；未提到的旧项沿用，调查不计完成，后来新项也须入账。
         # 后包只交本批变化，不靠本例主动重交同一 finding 来证明发现处置已累计。
-        # TODO: D01 另验同单元已有有效结论后收到相反有效结论，保留双方原文、理由、证据、来源和顺序。
+        # 同单元已有有效结论后收到相反有效结论时，台账保留双方原文、理由、证据、来源和顺序。
         # 该项标为状态不明／冲突并停止自动反复调查，其他项继续；不能后写覆盖、投票或自动解除。
         self.request["rules"] = {"rules.md": {"text": "Do not assign the value 1."}}
         issue = {"id": "forbidden-one", "category": "logic", "title": "Forbidden constant", "path": "large.py",
@@ -707,7 +707,7 @@ class ResumeLifecycleTests(ResumeFixture):
         self.assertEqual(self.saved("reviewer-2")["assessments"], [])
 
     def test_L25_checkpoint_write_failure_is_not_completed_work(self):
-        # TODO: D01 扩展落盘失败与恢复场景到已接受处置、重复／冲突及完整相关交付记录；保存成功后才确认收到。
+        # 发现台账矩阵将落盘失败及恢复扩展到结论、解除、调查、重复／冲突和完整相关交付；保存成功后才确认收到。
         # 当前检查点可靠性仍须保留，不能只凭目标／调查的保存测试宣称新状态机已验收。
         original_save = tasks.save
         def fail_checkpoint(path, value):
@@ -896,7 +896,7 @@ with tasks.result_lock(d):
 
     def test_L30_independent_reviewers_can_legitimately_read_same_source(self):
         """test_L30_independent_reviewers_can_legitimately_read_same_source() 核验各阶段可读同一冻结源码，回包没有 findings。"""
-        # TODO: D01 另验两名独立首审对同目标交同本地 ID 时各自保留，不互相覆盖或被当作重复冻结。
+        # 发现台账矩阵另验两名独立首审对同目标交同本地 ID 时各自保留，不互相覆盖或被当作重复冻结。
         # 稳定发现身份须包含固定版本、阶段与审核员；同目标和同源码读取不等于同一个审核执行单元。
         reads = []
         def callback(name, packet, options):
@@ -930,7 +930,7 @@ with tasks.result_lock(d):
 
     def test_L13_focus_whitespace_and_reordering_are_not_new_investigation(self):
         """test_L13_focus_whitespace_and_reordering_are_not_new_investigation() 排除调查文字整理造成的假推进，不核验有效结论去重。"""
-        # TODO: D01 按稳定发现状态区分同结论补充与纯重交，纯重交不能增加完成数或无限延续调查。
+        # 发现台账按稳定状态区分同结论补充与纯重交；台账矩阵另验纯重交不能增加完成数或无限延续调查。
         # 冲突冻结项不得再驱动自动调查，同时仍应允许其他待核项推进。
         calls = {}
         def repeated(name, packet, options):
@@ -952,7 +952,7 @@ with tasks.result_lock(d):
 
     def test_L21_evidence_only_partial_is_real_progress_and_needs_no_correction(self):
         """test_L21_evidence_only_partial_is_real_progress_and_needs_no_correction() 核验仅调查证据可保存，不把调查计作目标结论。"""
-        # TODO: D01 另验待核项从调查推进到有效结论；已有有效结论后再交调查不能重开待办或覆盖结论。
+        # 发现台账矩阵另验待核项从调查推进到有效结论；已有有效结论后再交调查不能重开待办或覆盖结论。
         count = 0
         def callback(packet, stage_dir, options):
             nonlocal count
@@ -1053,7 +1053,7 @@ class Non429FailureTests(ResumeFixture):
         return result
 
     def test_V1_invalid_schema_is_not_a_completed_stage(self):
-        # TODO: D01 在已有有效结论后另交结构／引用错误包，验证定位拒收且不覆盖历史结论，不制造语义冲突。
+        # 发现台账矩阵另验已有有效结论后收到结构／引用错误包时定位拒收、不覆盖历史结论，也不制造语义冲突。
         # 本组当前仍须拒绝坏结构、假引文和凭空 unresolved；累计沿用已核验证据不等于允许无证据 ID。
         def invalid(name, packet, options):
             output = reply(packet)

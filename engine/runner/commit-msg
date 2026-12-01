@@ -136,6 +136,10 @@ if [ "$status" -eq 0 ]; then
     status=2
 fi
 case "$review_status" in
+    needs_attention)
+        # 冻结冲突是正常停止后的结论缺口；提示查看已保存材料，不误导人为程序崩溃或恢复即可自动通过。
+        ui 'Review stopped with frozen conflicting conclusions; inspect the saved report. This is not a pass.' >&2
+        ;;
     running|paused|interrupted|not_run)
         ui 'Review is not complete; its saved task can be inspected or continued. This is not a pass.' >&2
         ;;
@@ -168,7 +172,12 @@ except ModuleNotFoundError:
 with open(sys.argv[1], encoding="utf-8") as source:
     result = json.load(source)
 print(tr("Review status: {v0}", v0=result["status"]))
-if result["status"] in {"incomplete", "running", "paused", "interrupted", "not_run"}:
+if result["status"] == "needs_attention":
+    # 冲突双方原始交付可能很长；这里只记录真实缺口和本次完整台账位置，不用最后一份 finding 代替全部依据。
+    print(tr("Review needs attention: {v0}", v0=result.get("incomplete_reason") or result.get("summary", "")))
+    print(tr("Frozen conflicts remain unresolved; retained findings may include unverified conclusions."))
+    print(tr("Full review and conflict records: {v0}", v0=str(Path(sys.argv[1]).resolve())))
+elif result["status"] in {"incomplete", "running", "paused", "interrupted", "not_run"}:
     print(tr("Review incomplete: {v0}", v0=result.get("incomplete_reason") or result.get("summary", "")))
 elif result["status"] == "issues":
     print(tr("Findings remain unresolved."))
@@ -182,7 +191,10 @@ if result["status"] not in {"clear", "issues"}:
             partial.append(item)
             known.add(key)
 if findings or not partial:
-    print(tr("Findings: {v0}", v0=len(findings)))
+    if result["status"] == "needs_attention":
+        print(tr("Retained findings (including unverified records): {v0}", v0=len(findings)))
+    else:
+        print(tr("Findings: {v0}", v0=len(findings)))
 for issue in findings:
     print(f"- {issue['path']}:{issue['line']} [{issue['origin']}] {issue['title']}")
     print("  " + issue["reason"])
@@ -197,7 +209,9 @@ advisories = result.get("advisories", [])
 if advisories:
     print(tr("Advisories (outside target, non-blocking): {v0}", v0=len(advisories)))
     for issue in advisories:
-        print(f"- {issue['path']}:{issue['line']} [advisory: outside target] [{issue['origin']}] {issue['title']}")
+        state = result.get("advisory_states", {}).get(issue.get("id", ""), "confirmed")
+        qualifier = "; verification pending" if state in {"pending", "conflict"} else ""
+        print(f"- {issue['path']}:{issue['line']} [advisory: outside target{qualifier}] [{issue['origin']}] {issue['title']}")
         print("  " + issue["reason"])
         print(tr("  Provenance: {v0}", v0=issue["origin_reason"]))
 PY
