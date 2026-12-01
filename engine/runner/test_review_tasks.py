@@ -1,4 +1,7 @@
-"""固定审核任务的状态、范围及核验测试，不调用付费模型。"""
+"""test_review_tasks.py 核对固定审核任务的状态、范围及现行整包交接，不调用付费模型。
+
+目标 assessment 分批合并与发现引用保全不等于 D01 的累计发现处置；D01 仍未实现，相关 TODO 是未来验收要求。
+"""
 
 import argparse
 import copy
@@ -21,12 +24,17 @@ class FakeReviewer:
         self.calls = 0
 
     def run(self, prompt, schema, stage_dir, **kwargs):
+        """run() 主动重交保存及前序阶段的全部发现，为现行整包协议提供确定性回包。
+
+        旧发现由替身合回本包且按 ID 去重，测试通过不能证明生产端已接受只交本批更新的 D01 协议。
+        """
         self.calls += 1
         if self.fail:
             raise RuntimeError("Synthetic adapter disconnected")
         packet = json.loads(prompt.rsplit("\n", 1)[1])
         paths = packet["remaining_targets"][:1] if self.partial else packet["remaining_targets"]
         findings = [item for item in (self.issue, self.advisory) if item]
+        # TODO: D01 实现后另用只交本批更新的替身验证历史状态沿用，保留本替身对现行全包协议的回归价值。
         findings.extend(item for item in packet["saved_stage_progress"]["findings"] if item not in findings)
         findings.extend(item for review in packet["prior_stage_reviews"] for item in review["findings"] if item not in findings)
         findings = list({item["id"]: item for item in findings}.values())
@@ -68,6 +76,7 @@ class TaskTests(unittest.TestCase):
             "line": 1, "rule_line": 1, "baseline_line": 0, "origin": "uncertain"}
 
     def test_partial_replies_finish_all_stages_and_keep_checkpoints(self):
+        # 这里只验证两目标 assessment 分批合并及已完成阶段复用，没有发现处置，不能作为 D01 台账验收。
         clients = []
         def factory(config):
             client = FakeReviewer(partial=True)
@@ -82,6 +91,8 @@ class TaskTests(unittest.TestCase):
         self.assertEqual([c.calls for c in clients[4:]], [0, 0, 0, 0])
 
     def test_outside_association_reports_without_blocking(self):
+        # TODO: D01 另测仅范围外发现尚未核实或存在同单元冲突时，保留完整未决说明及交付记录，仍不阻断本次必审范围。
+        # 本例只证明已有证据的范围外 finding 被投影为 advisory，不能冒充尚未实现的未决／冲突矩阵通过。
         result = tasks.execute(self.directory, lambda config: FakeReviewer(advisory=self.issue("outside.py")))
         self.assertEqual(result["status"], "clear")
         self.assertEqual(result["findings"], [])
@@ -173,6 +184,8 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual(tasks.load(self.directory / "result.json")["status"], "clear")
 
     def test_cross_cannot_drop_previous_findings(self):
+        # 当前整包协议将本包漏旧 ID 视为漏交；本例保留这个现状，不证明生产端已经维护 D01 的累计去向。
+        # TODO: D01 另测本批缺席但累计台账仍有记录可接收，最终台账真的没有有效去向仍不得收口。
         class Dropping(FakeReviewer):
             def run(inner, *args, **kwargs):
                 result = super(Dropping, inner).run(*args, **kwargs)
@@ -189,6 +202,7 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertTrue(result["summary"].startswith("Incomplete:"))
 
     def test_unresolved_id_without_retained_evidence_cannot_clear(self):
+        # 凭空 ID 没有已接受的历史证据；D01 沿用旧证据的设计不授权放过本例的悬空引用。
         class Dangling(FakeReviewer):
             def run(inner, *args, **kwargs):
                 result = super(Dangling, inner).run(*args, **kwargs)
@@ -197,6 +211,8 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual(tasks.execute(self.directory, lambda config: Dangling())["status"], "interrupted")
 
     def test_revised_assessment_replaces_old_conclusion(self):
+        # 目标 assessment 的合法修订与同阶段同执行单元 finding 的反向有效结论不是同一状态转换。
+        # TODO: D01 冲突验收按稳定 finding 身份另测，不能禁止本例已有的目标状态修订或正常跨阶段反证。
         old = {"assessments": [{"path": "a.py", "status": "issues", "reason": "Old issue."}]}
         reply = {"status": "clear", "findings": [], "assessments": [
             {"path": "a.py", "status": "clear", "reason": "Counterevidence resolved it."},
@@ -242,6 +258,7 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual({item["path"] for item in result["assessments"]}, {"a.py", "b.py"})
 
     def test_accounting_failure_retains_new_verified_finding_for_resume(self):
+        # 新发现先通过引用后被保全，后包仍因整包漏旧 ID 拒收；保全不是语义成立，也不是本批结论已接受。
         outer = self
         class OmittedPrior(FakeReviewer):
             def run(inner, *args, **kwargs):
@@ -268,6 +285,8 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual(tasks.execute(self.directory, lambda config: EssentialGap())["status"], "interrupted")
 
     def test_aggregate_failure_retains_new_verified_finding(self):
+        # 此处的 Contradiction 指目标聚合不一致；它未验证 D01 同一 finding 的相反有效结论冻结。
+        # TODO: D01 另测无效新包不覆盖旧有效结论，并把引用保全、有效处置与语义冲突三种状态分开验收。
         outer = self
         class Contradiction(FakeReviewer):
             def run(inner, *args, **kwargs):
@@ -397,6 +416,8 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_same_session_feedback_identifies_omitted_prior_ids(self):
+        # 当前反馈定位漏项后由替身重交全包收口；这仍是现行协议，不是只交本批更新的验收。
+        # TODO: D01 另测同结论重交明确指出已做项与剩余范围，纯缺席沿用旧状态，纯重复不算新完成。
         outer = self
         seen = []
         prior = [{"findings": [self.issue()], "assessments": []}]

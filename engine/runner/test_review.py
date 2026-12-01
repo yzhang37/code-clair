@@ -4,6 +4,7 @@
 确定性 ACP 夹具只验证输入、证据传输和 Git 行为，不验证真实模型的语义审核能力。
 所有目标、commit hook 和模型进程均在 TemporaryDirectory 中；不运行业务测试或联网。
 同步 review() helper 回归直接调用旧函数；真实 hook 单独使用新版 task 协议，不能混作公开 CLI 的同一份证明。
+旧全量交接通过不证明 D01 的发现累计处置、重复反馈或同阶段冲突已经实现。
 """
 
 import hashlib
@@ -433,6 +434,7 @@ class IsolatedReviewTests(unittest.TestCase):
         """review() 专测既有同步 helper，不把旧全量协议夹具当作新版公开 CLI 的验收。
 
         这些测试保留旧 index 默认、正文交付回执和重交证据边界；新任务 CLI 另由 test_review_tasks 验收。
+        D01 的分批接收须在新任务层另验，不能借此放宽旧 helper 或封闭调用的 account_for 全量交接。
         使用独立脚本让 ensure_runtime 的重执行保留原 argv，而不是通过 python -c 丢失脚本内容。
         """
         harness = self.root / "legacy-review-harness.py"
@@ -769,6 +771,8 @@ raise SystemExit(status)
 
     def test_same_session_feedback_cannot_drop_first_verified_ids(self):
         """test_same_session_feedback_cannot_drop_first_verified_ids() 补齐正文不能代替旧发现的保留或反证，原 account_for 继续拒绝漏项。"""
+        # TODO: D01 在新任务对应场景另验“本包缺席但累计台账仍存”与“最终真实漏项”的区别。
+        # 本例仍保护旧兼容链每包交代全部旧 ID 的约定，不能把现有拒收断言改成通过来冒充增量实现。
         self.environment["CLARITY_LANG"] = "en"
         self.install()
         self.write("edited.py", "VERSION = 2\n")
@@ -860,6 +864,7 @@ raise SystemExit(status)
 
     def test_quote_repair_cannot_drop_previously_verified_stage_findings(self):
         """test_quote_repair_cannot_drop_previously_verified_stage_findings() 无效新首答不解除旧发现，续答仍须由原 account_for 拒绝漏交代。"""
+        # D01 的累计沿用不取消结构／引文核验；本例的坏引用及后续漏项仍按旧链拒收，不是有效反向结论冲突。
         self.environment["CLARITY_LANG"] = "en"
         self.install()
         self.write("edited.py", "VERSION = 2\n")
@@ -966,6 +971,7 @@ raise SystemExit(status)
 
     def test_same_snapshot_context_retry_resolution_and_full_delivery_can_continue(self):
         """test_same_snapshot_context_retry_resolution_and_full_delivery_can_continue() 明确反证解除旧 ID 且本轮全文已交付，才按原流程继续审核。"""
+        # 本例包括旧 helper 的同阶段重取，验的是既有全量协议；不证明 D01 同执行单元的有效结论翻转已处理。
         self.environment["CLARITY_LANG"] = "en"
         self.install()
         self.write("edited.py", "VERSION = 2\n")
@@ -1103,6 +1109,9 @@ raise SystemExit(status)
                 require_context_delivery(run, "reviewer-1", context)
 
     def test_independent_initial_inputs_then_cross_review_preserves_each_finding(self):
+        """test_independent_initial_inputs_then_cross_review_preserves_each_finding() 核验双首审互不看意见，cross 沿原 ID 保留各路发现。"""
+        # TODO: D01 的新台账对应回归须保留这项独立性，不能用全局去重消掉同目标的第二份首审意见。
+        # 当前四个 ID 的全量传递不证明同执行单元的重复计数或冲突冻结。
         self.write("second.py", BROKEN)
         self.git("add", "second.py")
         self.install()
@@ -1125,6 +1134,8 @@ raise SystemExit(status)
         self.assertEqual(len(next(call for call in calls if call["stage"] == "summarize")["previous_reviews"]), 3)
 
     def test_incomplete_protocols_and_unresolved_findings_never_pass(self):
+        """test_incomplete_protocols_and_unresolved_findings_never_pass() 核验旧兼容协议的结构、引用、覆盖和全量去向拒收边界。"""
+        # D01 不放宽旧材料或封闭调用，也不允许凭空 unresolved；新任务的批次合并须另行实现与验收。
         self.install()
         modes = ("invalid_json", "invalid_reference", "invalid_quote", "missing_coverage",
                  "wrong_type", "model_failure", "cross_drop", "unresolved")
@@ -1184,6 +1195,7 @@ raise SystemExit(status)
 
     def test_valid_cross_resolution_is_not_restored_after_summary_failure(self):
         """test_valid_cross_resolution_is_not_restored_after_summary_failure() 有效反证撤回的问题不因后续故障复活。"""
+        # TODO: D01 的阶段台账另验本例反证去向及故障恢复；首审成立后 cross 解除是正常复核，不能当作同单元冲突冻结。
         self.install()
         for mode, expected_status, expected_code in [("cross_resolved", "issues", 1),
                                                      ("summary_failure_after_resolution", "incomplete", 2)]:

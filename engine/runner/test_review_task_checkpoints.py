@@ -3,6 +3,8 @@
 场景包括字段与总量诊断、引用局部纠错、已接受进度的故障恢复、旧问题解除的保留、轮次与完成边界，以及写入和发布故障。
 客户端替身确定性地构造、提交和修订回包，并控制故障时点；回包核验、阶段文件写入和恢复提示均经过生产代码。
 调查引用有效、新发现被保全、整包台账被接受、当前阶段已完成，是这些测试分别观察的状态。
+涉及旧 finding ID 的案例仍保护每包交代去向的现行协议，合法检查点保存不等于 D01 的发现处置累计台账。
+D01 设计仍未实现；下列 TODO 记录未来验收接点，设计链接见同目录 README。
 测试中的规则、问题和反证文字均为协议样本，不证明真实代码存在问题或模型的语义判断正确。
 本文件也不验证真实服务连接、工具读取游标、模型会话恢复或整轮后台调度。
 """
@@ -31,6 +33,11 @@ class CheckpointTests(unittest.TestCase):
     所有样本和任务文件仅存在于本测试的临时目录，不使用宿主任务或真实模型。
     """
 
+    # TODO: D01 实现后新增只交本批发现更新的三轮矩阵，不能用现有两目标 assessment 合并冒充发现处置累计。
+    # 39 项待核中，首批 1–5 成立、6–8 误报后应保存 8 项结论，9–39 共 31 项保持待办，不要求重抄旧项。
+    # 次批 9、11–15 成立、16 误报、10 仍调查后，应累计 15 项结论，待办准确为 10、17–39 共 24 项。
+    # 第三轮交接完整待办集合并允许自主调查顺序；有界展示须另示真实总数及省略量，后来新增发现也要入账。
+    # 身份须同时隔离固定版本、阶段、审核员和稳定 finding ID；两个独立首审或首审与反证的意见差异不算同单元冲突。
     def setUp(self):
         """setUp() 冻结两个可读目标并建立未开始的任务，供各场景使用生产保存与恢复路径。
 
@@ -512,6 +519,8 @@ class CheckpointTests(unittest.TestCase):
         本例直接进入 validate_reply()，先核对合法对照，再核对每个负例的实际错误位置与具体拒绝原因。
         每例只改变与预期错误有关的数据，避免被其它检查提前挡住时仍把它当成诊断正确。
         """
+        # TODO: D01 累计接收后补已有有效结论再收到坏结构、坏引用的场景，定位错误且不覆盖旧结论。
+        # 当前只验证单包拒收；错误包不能记为新的有效结论或语义冲突，沿用旧证据也不能放过凭空 ID。
         snapshot = copy.copy(self.snapshot)
         snapshot.target_paths = ["a.py"]
         snapshot.follow_context = False
@@ -574,6 +583,7 @@ class CheckpointTests(unittest.TestCase):
         首次调用只交付 a.py 的结论与调查，feedback 接受后故意抛 ModelFailure，使正常返回的保存路径无法执行。
         故障后直接检查阶段文件，再重新进入同一阶段，要求提示保留旧调查且只把 b.py 列为剩余目标。
         续作完成后合并两目标；剩余目标缩小不禁止审核员为关联取证再次读取已结论文件。
+        本例没有 finding 处置，只证明目标结论与调查的可靠保存，不证明 D01 增量发现台账已可恢复。
         """
         outer = self
         investigation = self.investigation()
@@ -672,6 +682,8 @@ class CheckpointTests(unittest.TestCase):
                 outer.assertEqual(progress["resolved"], [resolution])
                 # 本替身主动回传提示中的解除，证明显式交回后能够保留，不证明跨次调用漏交该 ID 必定被拒收。
                 # 新调用的 known_findings 不含仅已解除的 ID，且本包 resolved 替换旧值；同次调用漏项另由下方专例核对。
+                # TODO: D01 实现后另测恢复只交新项、完全不重交旧解除，累计台账仍须保留已接受处置。
+                # 已有有效结论之后再交“仍在调查”也不得自动重开该项；当前主动重交解除的样本未验证这些行为。
                 answer = outer.reply(packet["remaining_targets"], resolved=progress["resolved"])
                 outer.assertIsNone(options["reply_feedback"](json.dumps(answer)))
                 return answer
@@ -723,7 +735,14 @@ class CheckpointTests(unittest.TestCase):
         一次交齐目标时只需一轮；先交 a.py 的 partial、再补 b.py 时需要两轮，两种场景分别使用独立阶段名。
         每次调用先将同一回包提交两次反馈，再正常返回它，回调中的检查点始终未完成，最终收口才完成。
         结尾核对调用数、轮数和停滞数，防止重复接受被计成多轮，或最终重交同一内容被误判为没有进展。
+        本例没有 finding，只验证调用轮数幂等，不验证稳定 finding 身份的完成计数幂等。
         """
+        # TODO: D01 实现后补同单元同结论重交与补充证据：保留补充、完成只计一次，并明确反馈已做项与剩余范围。
+        # 纯重交不能算新调查；仍在调查后取得有效结论才移出待办，完成后再报调查不能覆盖既有有效结论。
+        # TODO: 同阶段同执行单元出现相反的有效结论时，保留双方原文、理由、证据、来源与顺序，冻结该项自动反复调查。
+        # 不得后写覆盖或投票择一；还须验证其他项继续推进、外部复核可读完整相关交接，冲突作为明确缺口而非 clear 或程序崩溃。
+        # 第三次重交任一方结论、换会话、跨轮或恢复后仍须保留冻结；后续阶段不得静默解冻，正常首次跨阶段反证另验。
+        # 独立首审之间或首审成立、cross 误报是阶段隔离下的正常复核，不能借同单元冲突规则阻断。
         outer = self
         for partial_first in (False, True):
             # False 是一轮完整交付，True 是先部分后完整的两轮交付；独立文件防止两种场景共享已保存状态。
@@ -764,6 +783,8 @@ class CheckpointTests(unittest.TestCase):
         恢复提示应没有剩余目标，客户端只正常返回空的本包台账；收口后的返回值和磁盘文件都须完整保留旧目标结论。
         因此恢复仍有一次调用，但不要求重新交付两份旧目标结论；这与 complete 已落盘后的直接复用不同。
         """
+        # TODO: D01 最终收口另测全部目标已有 assessment 但累计发现仍待核或冲突的情况，不能仅凭目标覆盖完成阶段。
+        # 必须核对旧项和后来新增项的有效去向；冲突可停止该项自动循环，但须保留缺口，不能计为已核实完成。
         outer = self
 
         class FailingAfterFullReply:
@@ -808,6 +829,7 @@ class CheckpointTests(unittest.TestCase):
         先保存旧问题，再在同一调用中接受它的解除和 a.py 结论，随后提交带 b.py 新发现但遗漏旧 ID 处置的回包。
         后包通过来源引用核验后可先保全新发现，却因整包漏项被拒收，不能替换先前接受的目标结论、调查和解除。
         故障后逐项检查这些字段，并确认 prior 中的旧问题没有复活；新发现被保全不证明业务判断已被交叉证实。
+        拒收遗漏解除的后包是现行全量交接协议的回归预期，不是 D01 的增量接收验收。
         """
         outer = self
         finding = self.finding()
@@ -827,6 +849,8 @@ class CheckpointTests(unittest.TestCase):
                 outer.assertIsNone(options["reply_feedback"](json.dumps(accepted)))
                 # 后包故意不交 resolved：按当前整包协议，本轮旧 ID 仍须交代，先前接受解除并未取消这项核验。
                 # 它的新发现已通过本包引用检查，生产 retain_findings() 会先保全，但其目标结论和新调查还未被接受。
+                # TODO: D01 实现后另测合法后包只更新新项仍沿用旧解除，并接受本批结论；纯缺席不再要求重抄旧处置。
+                # 坏结构或坏引用仍须拒收且不能覆盖旧有效结论；不得通过直接删本例拒收断言来宣称增量协议已实现。
                 rejected = outer.reply(["b.py"], findings=[new_finding],
                                        incomplete_reason="The previous finding's disposition is omitted; this cross-check is not complete.",
                                        investigation=outer.investigation("This rejected note must not replace accepted notes."))
@@ -854,6 +878,8 @@ class CheckpointTests(unittest.TestCase):
         调用已经返回不等于最终核验已通过；最终漏项须明确报出同一旧 ID，磁盘仍保留先前接受的解除与 a.py 结论。
         本例保护当前旧 ID 交代约定，不在这里将它改成增量处置协议。
         """
+        # TODO: D01 实现后反馈与最终返回须共享累计处置，后包缺席不丢旧解除，同一更新不能重复累计完成数。
+        # 最终仍须核对完整累计待办的有效去向；允许只交新项不等于允许真实遗漏，当前断言继续保护旧协议。
         outer = self
         finding = self.finding()
         resolution = {"id": finding["id"], "reason": "Frozen counterevidence withdraws this finding."}
@@ -887,6 +913,7 @@ class CheckpointTests(unittest.TestCase):
         客户端提交合法且无 finding 的 partial，使故障落在整份进度保存处；反馈若正常返回就立即判测试失败。
         最终要求异常传播且阶段文件不存在，本例不模拟已有文件的原子替换或真实磁盘故障。
         """
+        # TODO: D01 新增结论、解除、调查以及重复/冲突记录也须先成功落盘再确认收到，保存失败仍不能确认接受。
         outer = self
         original_save = tasks.save
         checkpoint_path = self.directory / "stages/reviewer-1.json"
@@ -918,6 +945,8 @@ class CheckpointTests(unittest.TestCase):
         磁盘须保留新调查且阶段未完成；恢复提示只剩 b.py，补齐后进入第二轮并正常收口。
         它与写入失败的区别是已有可靠进度，与完成后发布失败的区别是恢复仍需要审核剩余目标。
         """
+        # TODO: D01 将此故障恢复矩阵扩展到累计结论、解除、重复与冲突；尾部或发布失败都不能抹去已接受状态。
+        # 从既有私有任务资料读回相关交付原文、理由、证据、来源和顺序，不能只比较合并后的最后一条记录。
         outer = self
         notes = self.investigation()
 

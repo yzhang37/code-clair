@@ -11,6 +11,10 @@
 该限制和纠错预算写在实际检查点旁；不能把保存了原始记录、会话恢复或合法 JSON 当成审核通过。
 """
 
+# TODO: D01 已确认设计尚未实现：同一固定审核版本由 Clarity 维护累计发现台账，审核员只交本批更新。
+# 现行合法检查点先保存再发布的保证继续有效，但不等于已有增量接收、结论去重或同阶段冲突冻结。
+# 具体待补行为标在协议、归并、保存、恢复及收口接点；本轮仅补注释，不改变现行全量本包协议。
+
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -186,6 +190,9 @@ def stage_schema():
     assessments 记录目标的语义结论，findings 记录待核实问题，investigation 保存尚未收口的调查。
     三者不能互相代替；格式合法后还要经过原文、范围、结论一致性与历史发现去向的检查。
     """
+    # TODO: D01 的本批更新与累计状态仍需协议承接，分清有效结论、待核发现、调查记录和重复／冲突。
+    # 当前 partial 允许目标结论分批交付，并不免除本包交代所有旧 finding ID 及携带未决项证据的要求。
+    # 后续只在日常任务接收层实现增量，不能顺带放宽共享 schema 或材料维护、封闭审核调用的契约。
     from review import schema
     result = copy.deepcopy(schema())
     result["properties"]["status"]["enum"] = ["clear", "issues", "partial"]
@@ -370,6 +377,9 @@ def validate_reply(output, request, snapshot, sources):
     不满足核验条件时拒收，不自动改写引文或替模型判定规则是否被违反。
     本函数不保存检查点、不合并历史进度，也不确认全阶段完成；这些工作由 run_stage() 负责。
     """
+    # TODO: D01 要把本批结构／原文核验、累计台账更新和最终全量收口分开，不能只删除本包漏项检查。
+    # 必要的冻结版本、正式规则、范围授权、引文和结论一致性核验仍保留；模型自称成立或完成不足以接受。
+    # 新包结构或引用错误只产生明确纠错，不覆盖已接受结论，也不是一个新的有效反向结论或语义冲突。
     from review import Incomplete, validate
     required = set(stage_schema()["properties"]) - {"investigation"}
     if not isinstance(output, dict) or not required <= set(output) or set(output) - required - {"investigation"}:
@@ -477,6 +487,9 @@ def validate_reply(output, request, snapshot, sources):
     # 共享校验器不接受 partial，且按任意 finding 判断 issues；只转换传入状态，不改本包的阶段状态或阻断归属。
     base["status"] = "issues" if output["findings"] else "clear"
     validate(base, request["snapshot_id"], seen, sources, request["rules"])
+    # TODO: D01 中旧项未出现在本批时须沿用累计台账的既存状态和核验证据，不重新要求重抄，也不自动完成。
+    # 当前检查仍要求 unresolved ID 在同包 findings 中有证据；未来沿用旧证据不等于允许凭空 ID 或免验新引用。
+    # 下方目标 issues 与 findings 的对应也需结合累计有效状态核对，不能以省略旧发现造成目标假 clear。
     if set(output["unresolved_ids"]) - {item["id"] for item in output["findings"]}:
         raise Incomplete("Unresolved IDs must refer to retained findings with evidence.")
     if output["findings"] and output["current_category"] not in {item["category"] for item in output["findings"]}:
@@ -511,6 +524,7 @@ def make_prompt(request, snapshot, role, remaining, prior, progress):
     首审不接收另一位首审意见，交叉反证接收全部首审记录，汇总接收首审与交叉反证记录。
     源码通过冻结工具按需取得；这里的 compact 只缩减记录投影，仍携带完整 findings 和调查摘要。
     本函数每次重新交付规则、前序记录及自身检查点，并没有只传本轮变化的通讯协议。
+    remaining_targets 统计文件或片段目标，不是待核 finding ID 集合，也不能代表发现的完成数量。
     """
     from review import numbered
     rules = {path: numbered(value["text"]) for path, value in request["rules"].items()}
@@ -520,13 +534,21 @@ def make_prompt(request, snapshot, role, remaining, prior, progress):
                 "unresolved_ids": review.get("unresolved_ids", []), "complete": review.get("complete", False),
                 "investigation": review.get("investigation", {}),
                 "summary": review.get("summary", ""), "incomplete_reason": review.get("incomplete_reason", "")}
+    # TODO: D01 的交接须保留固定版本、阶段、审核员与稳定发现身份；当前 compact 不是完整累计交付历史。
+    # 首审、cross 和 summary 的来源关系须能回查，不能把不同执行单元的同号记录当作重复或相互覆盖。
     # 前序阶段的意见只是待检验材料；角色说明要求自行找反证，不以多数意见代替语义核查。
+    # TODO: D01 由累计台账准确给出尚待处理的发现，与下方按 assessment 得出的 remaining_targets 分开。
+    # 完整待办集合、实际总数和有界展示预览必须区别标明，展示省略不能缩小统计，也不能要求重抄全量历史。
+    # 三轮39项例的第三轮应继续10及17–39共24项；审核员自主选调查顺序，不因提示只展示部分而漏掉其余项。
     packet = {"snapshot_id": request["snapshot_id"], "target_repository": request["repository"],
               "tree": snapshot.tree, "baseline_tree": snapshot.baseline_tree,
               "required_targets": snapshot.target_paths, "remaining_targets": remaining,
               "line_ranges": snapshot.line_ranges, "follow_context": snapshot.follow_context,
               "adopted_rules": rules, "prior_stage_reviews": [compact(item) for item in prior],
               "saved_stage_progress": compact(progress), "human_responses": request.get("responses", [])}
+    # TODO: D01 实现接收与累计后，再同步本处运行提示中的全量交接要求及重复反馈；本轮字符串保持原文。
+    # 当前 Keep all previous finding IDs 仍要求本包逐项交代；保存了检查点不能把这段文字解释为只交变化项。
+    # 未来重复反馈须明确已做项及真实剩余范围，而非继续索要已接受结论；这不取消独立首审、反证或汇总。
     contract = """Review this fixed version using ONLY adopted_rules, not cases or material-quality checks.
 Choose your own source investigation order and relevant searches. The frozen context tools provide source on demand.
 required_targets is the complete blocking set; line_ranges restrict a named target to those inclusive current lines.
@@ -601,6 +623,9 @@ def work_signature(review):
 
     它只识别可确定的重复，不证明自然语言推理正确；正式完成仍由原来的证据和目标校验决定。
     """
+    # TODO: D01 的完成计数须按稳定发现身份及有效处置集合判断，不能按消息条数、数组长度或文字改写累计。
+    # 当前整份 findings／resolved 的内容参与签名，尚不是同结论语义去重；补充可保留，纯重交不得冒充新调查。
+    # 冲突冻结项也不能反复驱动该项自动调查；其余待核项和真实调查推进仍须分别处理。
     investigation = review.get("investigation") or {}
     notes = {key: sorted({" ".join(item.split()) for item in investigation.get(key, []) if item.strip()})
              for key in ("established_facts", "open_questions", "next_steps")}
@@ -625,10 +650,15 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
     暂停在回合开始或 partial 保存后响应；连续两轮没有新目标结论或调查、发现处置进展时中断。
     恢复沿用已保存的结论与调查；完整覆盖且 complete 的阶段直接返回，不重跑该阶段。
     complete 只表示当前阶段收口，整轮结果由 execute() 在所有必要阶段完成后形成。
+    当前按目标累计结论，但发现仍使用全量本包交接，并没有 D01 的累计处置状态机或冲突冻结。
     """
     from review import Incomplete, account_for
+    # TODO: D01 台账须绑定本任务固定审核版本、阶段、审核员和稳定 finding ID，恢复不得混入其他版本或执行单元。
+    # 当前阶段按 name 分文件且首审加 ID 前缀，尚不足以将累计有效结论、重复和冲突历史作为独立状态维护。
     progress_path = directory / "stages" / (name + ".json")
     progress = load(progress_path) if progress_path.exists() else {"assessments": [], "findings": [], "resolved": [], "unresolved_ids": [], "round": 0, "complete": False}
+    # TODO: D01 恢复须沿用已接受的成立／误报结论、解除、调查及重复／冲突记录，不能因后包缺席或调用尾部故障退回。
+    # 原始相关交付沿用既有私有任务资料保存；不能只恢复最后一份字典，也不授权改通用日志或删除取证资料。
     # 人明确恢复后允许再次尝试；只在同一次执行内累计停滞，旧计数不能让新执行立即失败。
     progress["stalled_rounds"] = 0
     sources = LazySources(snapshot)
@@ -636,6 +666,8 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
         # 完成依据是已落盘的 assessment，而不是读取过的路径或读到的行数；后者不能充当代码结论。
         completed = {item["path"] for item in progress["assessments"]}
         remaining = [path for path in snapshot.target_paths if path not in completed]
+        # TODO: D01 的完成快捷路径还须建立在累计发现台账有效收口之上；有待核或冲突时不能仅凭全目标覆盖返回完成。
+        # 合法未完成检查点可恢复，不因此成为阶段完成；恢复后也不能重新要求已接受项重交才能继续。
         # 已完成检查点写入后，即使后续发布失败，恢复也直接复用，不为重新发布而再次调用模型。
         if not remaining and progress.get("complete"):
             return progress
@@ -646,9 +678,13 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
         round_number = progress["round"] + 1
         stalled_rounds = progress.get("stalled_rounds", 0)
         # 本轮见过的发现身份一直用于去向核对；即使中间检查点已保存解除，最后的回包也不能悄悄遗漏该处置。
+        # TODO: D01 中本包未提到的旧项应在累计台账沿用；这里目前只汇总现存 findings，不是全部处置与交付历史。
+        # 复核中新发现也须入账并纳入后续待核和最终核验，不能只检查任务开始时的固定39项。
         known_findings = {item["id"]: item for item in
                           [*progress["findings"], *(finding for review in prior for finding in review.get("findings", []))]}
         stage_status(directory, name, "running")
+        # TODO: D01 要在相关私有回合资料中保留全部相关交付原文、理由、证据、来源与顺序，供外部 LLM 复核冲突。
+        # 当前回合目录与阶段最新记录不是同阶段冲突台账，不能以有原始文件便宣称冲突处理或完整交接已经完成。
         round_dir = directory / "stages" / name / (str(round_number) + "-" + str(time.time_ns()))
         round_dir.mkdir(parents=True, exist_ok=True)
         context = {"snapshot_root": str(snapshot.root), "current_files": snapshot.files,
@@ -662,6 +698,9 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
 
             交叉反证和汇总沿用原 ID 才能追踪去向；加前缀不改变证据或语义判断。
             """
+            # TODO: D01 的重复／冲突比较只针对同固定版本、同阶段、同审核员执行单元的同一稳定 ID。
+            # 两名独立首审对同目标的判断各自有效；首审成立而 cross 判误报是正常反证，不能按同单元冲突冻结。
+            # 后续仍须追踪跨阶段的原 ID 及来源，不能简单给所有阶段重命名而切断既有去向核验。
             if role == "reviewer":
                 prefix = name + ":"
                 def qualify(value):
@@ -680,6 +719,12 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
             合并顺序为已保存发现、前序阶段发现、本包发现，后出现的同 ID 内容覆盖前项。
             本函数只保全发现；目标结论、调查和处置由后续完整检查点一起提交。
             """
+            # TODO: D01 须区分原文核验后的发现保全和必要核验后的有效结论，前者不能直接计为“确认 Bug”。
+            # 同单元同稳定 ID 再交相同有效结论时保留补充记录、不重复计完成数，且须提示已做项及真实剩余项。
+            # 若同单元已有有效结论又收到相反有效结论，须标为状态不明／冲突，停止该项自动来回调查，其他项继续。
+            # 保留双方全部相关交付原文、理由、证据、来源和顺序；不得按下方字典后写覆盖、投票或悄悄解除。
+            # 已冻结项第三次收到任一方结论也只补相关记录；跨轮、换会话或恢复不得自动解冻、覆盖或重新加入自动调查。
+            # 坏结构／坏引用不进入有效结论，也不能冒充语义冲突；整包前置失败仍可能挡住其它局部有效项，未承诺逐项救回。
             # 引用通过核验的事实先留作待核验发现；后面的台账、ID 交代或重交失败不能抹掉它们。
             known_findings.update({item["id"]: item for item in answer["findings"]})
             if not answer["findings"]:
@@ -688,6 +733,7 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
             # 较新检查点已解除的旧发现不能因保全另一项新发现而从 prior 复活；本包明确重新提出的同 ID 仍会保留。
             resolved_ids = {item["id"] for item in progress.get("resolved", [])}
             previous = [*progress["findings"], *(f for p in prior for f in p.get("findings", []) if f["id"] not in resolved_ids)]
+            # TODO: D01 的已接受结论与冲突证据不能被此处同 ID 的保全更新覆盖；当前 retained 只保留后出现的 finding。
             retained = {item["id"]: item for item in [*previous, *answer["findings"]]}
             progress.update(findings=list(retained.values()), complete=False)
             save(progress_path, progress)
@@ -705,20 +751,29 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
             missing = ({item["id"] for item in previous} - {item["id"] for item in answer["findings"]}
                        - {item["id"] for item in answer["resolved"]} - set(answer["unresolved_ids"]))
             if missing:
-                # TODO:
-                # 缺项反馈仍只显示前 24 个 ID，须补清剩余数量，不能将这个预览称为完整缺项清单。
+                # TODO: D01 须区别本批未重复旧项与最终累计台账真实漏项；当前两者仍按本包全量交接要求拒收。
+                # 当前缺项反馈只显示前24个 ID，未来须标明完整集合、展示预览、实际总数和省略数，不能将预览称为全清单。
                 raise Incomplete("Explicitly retain or resolve these previous finding IDs with evidence: " +
                                  json.dumps(sorted(missing)[:24], ensure_ascii=False))
-            # TODO:
-            # 部分成果与全量发现去向的交接尚未拆开，本包仍须按 account_for() 的全量约定交代旧 ID。
-            # 例如已保存 39 项而 partial 只提交 8 项，另 31 项没有在本包保留或解除，仍会拒收；不能自动视为已核实。
+            # TODO: D01 要在此分开中间批次接收与最终累计收口；现状仍须按 account_for() 的全量本包约定交代旧 ID。
+            # 当前已有39项而 partial 只交8项、另31项未在本包交代时仍会拒收，不能把它描述成已接受的增量协议。
+            # 未来三轮例：初始39项待核，第一轮1–5成立、6–8误报，经必要核验保存8项结论，9–39共31项仍待核。
+            # 接收第一轮不要求重抄其余31项；省略项沿用原状态，不能自动解除、丢失或视为已核实完成。
+            # 第二轮9、11–15成立、16误报、10仍在调查：沿用第一轮，累计1–9及11–16共15项结论，10及17–39共24项待核。
+            # 10的有用调查可以保存但不计完成；第三轮继续10及17–39，由审核员自主选顺序，不重做已接受的15项。
+            # 收口仍须核对全部必审目标、全部旧／新增待核发现的有效去向及既有核验链，不可仅删除下方调用就算实现。
             account_for(previous, answer)
+            # TODO: D01 比较累计有效状态的真实推进；同项相同结论重交或回调后最终原样返回都不得重复累计完成数。
+            # 调查转为有效结论属于正常推进，纯重交不能因摘要或文字改写冒充新调查；保留补充与计完成是不同动作。
             current_work = work_signature({key: answer.get(key, progress.get(key))
                                            for key in ("investigation", "findings", "resolved")})
             # 比较本轮起点的目标集合，包含本次调用中已被接受的结论，避免最终回包重交同一内容时误判为停滞。
             advanced = any(item["path"] not in completed for item in assessments) or current_work != previous_work
             checkpoint = copy.deepcopy(progress)
             checkpoint["assessments"] = assessments
+            # TODO: D01 按稳定身份更新累计发现及处置；当前这些字段按本包替换，历史 resolved 并未自动累积。
+            # 已接受结论、旧解除和未提到的待核项须沿用，后来新增项须入账；不能按回包条数增加完成数。
+            # 未有结论时保存“仍在调查”且留在待办，随后有效结论可完成；已有结论后再说调查中不得自动退回或覆盖。
             checkpoint.update({key: answer[key] for key in
                                ("findings", "resolved", "unresolved_ids", "summary", "current_category", "incomplete_reason")})
             # 旧版合法回包可不含 investigation，缺省不表示要求清空已有调查。
@@ -734,6 +789,9 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
             本包或台账不合格时只返回纠错提示，已保全发现仍留存，不提交未接受的目标结论和调查。
             回包核验错误通过 correction_feedback() 生成文本，保存或发布失败则继续传播为任务故障。
             """
+            # TODO: D01 的“收到”确认须在本批必要核验及累计记录落盘成功之后；先口头接受再保存会在尾部故障时丢失承诺。
+            # 当前已先保存合法未完成检查点再发布，这项保证须保留并扩展到结论、解除、调查及重复／冲突记录。
+            # 坏包须定位结构／引用错误并保留已接受结果；不承诺整包失败时逐项救回，也不把错误包记成有效冲突。
             nonlocal progress
             candidate = None
             try:
@@ -755,12 +813,16 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
                 retain_findings(answer)
                 checkpoint, advanced = prepare_progress(answer)
                 if answer["status"] == "partial" and not advanced and not (directory / "pause.request").exists():
+                    # TODO: D01 在同单元同项相同结论重交时明确反馈“收到，此项已做，请继续剩余范围”，列明重复项及真实余项。
+                    # 不能仅用当前通用继续调查提示索要已完成项；冲突项应保留缺口并停止该项自动调查，其他待核项继续。
                     return ("Continue investigating this SAME fixed version in this SAME session. Follow the returned "
                             "read cursors rather than restarting every target. A partial reply with no concluded target "
                             "must include a bounded investigation checkpoint: established facts with source references, "
                             "open questions and concrete next steps. Do not invent completion or change the rules.")
             except (ValueError, KeyError, TypeError, Incomplete) as error:
                 return correction_feedback(candidate, [str(error)], request, sources)
+            # TODO: D01 的有效冲突应形成明确的状态不明／冲突记录与交接，不能混进格式纠错无限重试或伪装为进程崩溃。
+            # 保存失败不得确认已接受；已保存后发生调用或发布尾部故障，恢复须读取原累计记录且不回退状态。
             # 核验通过后才提交整份进度；写入失败向调用方传播，不能被上面的模型纠错分支误当成坏回包。
             save(progress_path, checkpoint)
             progress = checkpoint
@@ -773,9 +835,12 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
                             reply_feedback=feedback)
         # 最后一次回答可能未进入反馈回调，正常返回后仍须核对原文、台账与旧发现去向。
         # 客户端也可能先在最终 JSON/schema 解码处失败；未返回正文时，本处不会执行，不能指望这里补全那类诊断。
+        # TODO: D01 的反馈保存与正常返回须共用累计台账，相同消息重放不重复计数；最终包不重抄旧项也不能抹去已接受处置。
         output = qualify_reply(validate_reply(output, request, snapshot, sources))
         retain_findings(output)
         checkpoint, _ = prepare_progress(output)
+        # TODO: D01 非 partial 声明仍不能单独收口，须先核对全部必审目标和全部累计待核发现的有效去向。
+        # 冻结的状态不明／冲突可以停止该项自动循环并报告缺口，但不能作为 clear 或已核实完成。
         # 只有调用正常返回且最终核验通过，才设置阶段完成；同一轮已在反馈中保存过也不重复增加计数。
         checkpoint["complete"] = output["status"] != "partial"
         save(progress_path, checkpoint)
@@ -784,6 +849,8 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
         stage_status(directory, name, "complete" if progress["complete"] else "partial")
         if output["status"] == "partial" and (directory / "pause.request").exists():
             raise TaskPaused("Task paused at a saved stage checkpoint.")
+        # TODO: D01 纯重交不得刷新停滞、增加完成数或触发已做项重查；冲突只冻结该项，不能阻止其他项继续推进。
+        # 当前两轮门槛比较目标与整份调查／发现内容的签名，尚未按累计有效结论和冲突状态判断；不能仅调门槛冒充实现。
         # 给阶段收口和一次未推进重交留出机会；同样内容反复返回才停止，避免无限假运行。
         if output["status"] == "partial" and progress["stalled_rounds"] >= 2:
             raise Incomplete("Repeated partial replies without new saved investigation or target conclusions; progress can be resumed. " +
@@ -798,10 +865,15 @@ def publish_progress(directory, name, progress, snapshot):
     每路真实结论以 stages/<name>.json 为准，不能将多路计数相加后声称审完更多独立文件。
     partial_findings 汇集现有发现并排除已有解除 ID，仍是待后续核验的预览，不是最终报告。
     """
+    # TODO: D01 分别发布目标覆盖与稳定 finding 身份的已结论、待核、重复及冲突信息；当前 concluded 只数 assessment。
+    # 完整台账、当前类别／数量预览和真实总数须分开，不能相加两位首审的覆盖来声称完成更多目标或发现。
+    # 冲突报告须让外部 LLM 查看全部相关交付原文、理由、证据、来源和顺序，而不是只有最后一份 finding 或一句冲突摘要。
     with result_lock(directory):
         save(directory / "progress.json", {"stage": name, "concluded": len(progress["assessments"]),
                                             "required": len(snapshot.target_paths), "updated_at": time.time()})
         partial, resolutions = {}, set()
+        # TODO: D01 的同执行单元冲突资料不能被下方最新项投影或解除过滤抹去；预览不承担完整累计台账的职责。
+        # 当前跨阶段 resolved ID 并集只是现有预览算法，D02 的跨阶段解除并集问题另留，不借本 TODO 宣称已经修复。
         for path in (directory / "stages").glob("*.json"):
             stage = load(path)
             for item in stage.get("findings", []):
@@ -823,6 +895,9 @@ def aggregate_assessments(progress, output, snapshot):
     本检查用于首审、交叉反证和汇总各自的台账，不能用首审完成替代后续阶段完成。
     全部目标有结论不等于所有源码字节都须重新读取；语义完成依赖 Agent 的实际调查与证据。
     """
+    # TODO: D01 的目标 assessment 与 finding 处置是两套集合，文件全有结论不等于发现全部有有效去向。
+    # 收口时下方本包 findings 一致性须衔接累计有效状态，仍保留全部必审目标和既有证据核验，不能缩小范围。
+    # 合法反证后修订目标 assessment 是既有能力，不能把任意 clear／issues 的目标变化当作同单元 finding 冲突。
     from review import Incomplete
     items = {item["path"]: item for item in progress["assessments"]}
     items.update({item["path"]: item for item in output["assessments"]})
@@ -883,6 +958,8 @@ def execute(directory, client_factory=create_model):
                     return answer
 
                 reviews, failures, pauses = {}, {}, {}
+                # TODO: D01 为每个独立首审分别维护同固定版本的累计台账，不能因一位已经审过同目标便跳过另一位。
+                # 稳定 ID 相同也须先辨明审核员及执行单元，不能跨首审去重或误触同阶段冲突冻结。
                 with ThreadPoolExecutor(max_workers=count) as pool:
                     futures = {pool.submit(run_recorded, f"reviewer-{index}", "reviewer", []): f"reviewer-{index}"
                                for index in range(1, count + 1)}
@@ -903,8 +980,15 @@ def execute(directory, client_factory=create_model):
                     return result_record(directory, request, status, summary,
                                          pause_requested=(directory / "pause.request").exists())
                 first_reviews = [reviews[f"reviewer-{index}"] for index in range(1, count + 1)]
+                # TODO: D01 接入阶段交接时保留各首审、cross、summary 的身份和原始依据，既有独立首审→反证→汇总链不缩减。
+                # 首审“成立”而 cross“误报”属于正常跨阶段反证，须按原核验链处理，不是同阶段同审核员反向重交的冻结条件。
+                # 但前序阶段已经冻结的同单元冲突须带原记录交付，后续阶段不能借正常反证之名静默解冻或抹掉该冲突。
                 cross = run_recorded("cross", "cross", first_reviews)
                 final = run_recorded("summary", "summary", [*first_reviews, cross])
+                # TODO: D01 生成最终结果前核对全部必审文件／片段结论、必审范围内旧及新增待核发现的有效处置与既有核验链。
+                # 必审范围内调查中或状态不明／冲突不能自动计完成；可停止冲突项自动循环并交付缺口，不能沿用“无 finding 即 clear”假通过。
+                # 全部发现的去向都要保留；仅范围外的未决／冲突仍作为未核实 advisory 交付，不阻断本次，也不能伪称已证实。
+                # 范围外关联发现仍作 advisory 而不阻断本次必审范围；最终提交决定仍由人作出，不因累计台账改变规则或范围。
                 findings = [f for f in final["findings"] if in_scope(snapshot, f)]
                 advisories = [f for f in final["findings"] if not in_scope(snapshot, f)]
                 limitations = [item for item in final["assessments"] if item["status"] == "not_reviewable"]
@@ -919,6 +1003,8 @@ def execute(directory, client_factory=create_model):
             except TaskPaused as error:
                 return result_record(directory, request, "paused", str(error), pause_requested=True)
             except Exception as error:
+                # TODO: D01 的有效语义冲突须以可复核的明确缺口交付，不能为了停止单项重查便走本故障分支或冒充全部通过。
+                # 真正认证、协议、保存及执行故障仍如实报告，已持久化台账与原始记录继续保留供恢复。
                 # 认证、协议与实际进程故障如实保留，不能伪装为仍在后台继续或代码不合格。
                 return result_record(directory, request, "interrupted", type(error).__name__ + ": " + str(error))
     except BlockingIOError:
@@ -926,7 +1012,14 @@ def execute(directory, client_factory=create_model):
 
 
 def emit(directory, *, as_json=False):
-    """emit() 输出任务真实状态；CLI 成功提交后台任务与审核通过是不同的机器字段。"""
+    """emit() 输出任务真实状态；CLI 成功提交后台任务与审核通过是不同的机器字段。
+
+    可读报告在非终态展示待核发现，终态按当前类别展示问题并保留其他类别数量；这些展示不构成完整交付历史。
+    JSON 输出与可读报告使用同一结果记录，打印或写报告不补做任何语义核验。
+    """
+    # TODO: D01 展示累计待办与冲突缺口时须区分完整集合、当前类别／有界预览和实际总数，不能将省略视为已处理。
+    # 外部 LLM 必须能查看冲突双方全部相关交付原文、理由、证据、来源与顺序；当前 result／report 投影尚无此保证。
+    # 冲突不能显示成 clear、已核实完成或程序崩溃；本轮不改实际输出字符串，D02 的预览解除归并另行处理。
     with result_lock(directory):
         result = load(directory / "result.json")
         if result["status"] == "running" and not worker_alive(directory) and not worker_starting(directory, result):
@@ -1070,6 +1163,8 @@ def start(repo, state, config, args):
                "runner": str(runtime / "runner/review.py"),
                "texts": {name: engine_files[name].decode("utf-8") for name in
                          ("workflow.md", "prompts/review.md", "prompts/summarize.md")}}
+    # TODO: D01 累计台账只属于本固定请求／审核版本，再按阶段、审核员和稳定 finding ID 区分执行单元。
+    # 当前 task_id 已绑定冻结范围、规则、回应、引擎和模型等输入；不能把别的任务同号项去重，或把恢复混成新工作区审核。
     task_id = identity(request)
     request["snapshot_id"] = task_id
     directory = state / "tasks" / task_id

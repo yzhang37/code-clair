@@ -211,6 +211,8 @@ def numbered(text):
 
 def schema():
     """schema() 只约束证据传输形状；是否成立仍由独立审核及反证判断。"""
+    # TODO: D01 的本批更新与累计台账协议仍待日常任务层实现，当前共享形状没有累计处置或冲突冻结语义。
+    # 新任务 stage_schema() 的适配不能自行放宽这里的兼容调用，材料维护和封闭审核也不自动采用日常任务增量约定。
     strings = ["id", "category", "title", "path", "question", "reason", "code_quote",
                "rule_path", "rule_quote", "origin_reason", "counterevidence"]
     props = {key: {"type": "string"} for key in strings}
@@ -236,6 +238,8 @@ def validate(output, snapshot, expected, files, rules, *, candidate_files=None, 
     健康检查可引用同路径的正式或候选原文，但编写质量只引用 principles，其他问题仍引用正式规则。
     代码阶段不传这两个额外集合，因此元原则和候选资料不能成为代码 finding 的准则。
     """
+    # TODO: D01 的累计合并不取消本层版本、expected 覆盖、唯一 ID、必要理由及源码／正式规则引文核验。
+    # 日常任务的 validate_reply() 目前按本批目标适配后调用本层；增量旧证据沿用须由任务层核实，不能全局放宽此校验。
     if not isinstance(output, dict) or set(output) != set(schema()["properties"]):
         raise Incomplete(tr('Model did not return a complete review record'))
     if output["snapshot_id"] != snapshot:
@@ -294,6 +298,11 @@ def account_for(previous, output):
     它检验的是本包记录完整性；把它用于部分调查时，调用方仍须满足全量交接约定。
     该边界不同于“所有旧问题本轮必须核查完”，也不同于“只更新本轮变化便自动沿用其余台账”。
     """
+    # TODO: D01 应在日常任务侧区分本批核验／累计更新与最终全量收口，只在最终累计台账上核对全部旧／新增发现去向。
+    # 中间批次省略旧项应沿用已保存状态，不要求重抄；最终仍不得漏项、凭空 pending、无证据解除或把冲突计为 clear。
+    # 当前 prepare_progress() 仍对每包调用这里；不能删除共享拒收条件来冒充增量实现，旧 run_stage() 和 cross／summary 仍需全量。
+    # 本函数不保存、不累积、不裁定语义，材料维护或封闭审核等其他调用边界也不得随 D01 自动放宽。
+    # 全部记录有去向与本次阻断归属是两项检查；日常任务层不能因范围外仍待核或冲突而扩大必审边界。
     before = {item["id"] for item in previous}
     after = {item["id"] for item in output["findings"]}
     resolved = {item["id"] for item in output["resolved"]}
@@ -311,6 +320,9 @@ def make_prompt(role, packet, instruction, prior=None, texts=None):
     反证读取首审意见，汇总也读取首审与反证意见；并非只有反证阶段才能收到 prior。
     代码阶段只使用正式规则与冻结事实，不以材料质量或固定案例验收作为开始条件。
     """
+    # TODO: D01 在 review_tasks.make_prompt() 的日常任务交接接点实现后，仍须单独核对本兼容生成器及其真实调用契约。
+    # 当前这里的运行字符串仍要求全量旧 ID 交代，context 路径另有全文取材约定，不能把新任务的增量设计直接套入。
+    # 本轮只在字符串外记录边界，不改变任何返回提示；材料质量、封闭输入和旧兼容执行链不因 D01 获得隐式放宽。
     texts = texts or {"workflow.md": (ENGINE / "workflow.md").read_text(),
                       "prompts/" + role + ".md": (ENGINE / "prompts" / (role + ".md")).read_text()}
     common = texts["workflow.md"]
@@ -398,6 +410,8 @@ def retained_context_findings(previous, records, prefix=""):
     首审在这里统一加本阶段前缀，交叉反证和汇总保留既有 ID；不修改记录或调用方原结果。
     工作量随输入发现和记录中的发现、解除项总数增长，字典仅保存尚未解除的 ID。
     """
+    # TODO: D01 的累计有效结论、同单元重复及有效相反结论冻结尚未由本兼容重放器实现，不能将当前后写 finding 当完整台账。
+    # 若后续明确迁移此调用链，须保留 accounted 的去向核验、独立首审身份与跨阶段反证关系，不能借日常任务需求静默改旧协议。
     active = {item["id"]: copy.deepcopy(item) for item in previous}
     for record in records:
         result = record["result"]
@@ -494,6 +508,8 @@ def run_stage(model, directory, name, prompt, snapshot, expected, files, rules, 
     新结果仍用原 validate 和 account_for 核对，失败时通过 retained_results 交回历史及本次有效证据。
     无 context 的封闭调用保持原来的缓存与输入行为。
     """
+    # TODO: D01 的日常分批设计不自动迁移本兼容链，这里仍按完整结果、完整取材和全量旧 ID 交接，不是分批累计台账。
+    # 后续如需迁移须分别核对缓存、首答保全、解除及最终收口，不能直接放宽共享 account_for() 影响未迁移调用者。
     stage = directory / name
     stage.mkdir(exist_ok=True)
     key = digest(prompt)
@@ -528,6 +544,7 @@ def run_stage(model, directory, name, prompt, snapshot, expected, files, rules, 
         imported = stage / ("attempt-" + str(time.time_ns()))
         imported.mkdir()
         try:
+            # TODO: D01 若覆盖兼容缓存恢复，须先核对同固定版本与同执行单元的累计记录；当前仍按完整旧包核对，不自动补缺项。
             account_for(previous_findings or [], cached)
             accounted = True
         except Incomplete:
@@ -576,6 +593,8 @@ def run_stage(model, directory, name, prompt, snapshot, expected, files, rules, 
 
         def retain_turn(result, location):
             """retain_turn() 先保存原文核验通过的本轮发现，解除项仍须经过原 account_for。"""
+            # TODO: D01 的中间增量接收不得靠取消此旧调用的 accounted 门槛实现，当前失败回合仍只补有效发现而不擅自解除。
+            # 引文保全也不等于确认成立、去重或冲突处置；新任务的累计台账与这里的回合记录不能混称为已实现同一协议。
             error = None
             try:
                 account_for(list(prior.values()), result)
@@ -1165,6 +1184,8 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
                               snapshot, current, current, code_rules, context=context,
                               previous_findings=findings if context is not None else None,
                               retained_results=cross_retained if context is not None else None)
+            # TODO: D01 若迁移本兼容反证链，最终仍须以完整累计记录核对每项去向；当前 cross 仍提交全量本包。
+            # 首审成立而反证解除是预期跨阶段复核，不能误用同阶段同审核员冲突冻结来阻止该反证。
             account_for(findings, cross)
         except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
             if context is not None:
@@ -1183,6 +1204,8 @@ def review(repo, target, baseline, config, state, config_path=None, *, directory
                                [*initial, cross], texts), snapshot, current, current, code_rules, context=context,
                                previous_findings=cross["findings"] if context is not None else None,
                                retained_results=summary_retained if context is not None else None)
+            # TODO: D01 若迁移本兼容汇总链，须保留全部必要阶段与旧／新增发现的最终核验，不能把累计保存或目标覆盖当整体完成。
+            # 当前这里仍核对本包完整去向；材料维护与封闭调用不因日常任务的中间部分接收而自动更改契约。
             account_for(cross["findings"], result)
         except (ModelFailure, Incomplete, InstallError, OSError, ValueError, TypeError, KeyError):
             if context is not None:
