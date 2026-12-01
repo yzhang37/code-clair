@@ -1,14 +1,16 @@
 """test_acp_model.py 通过确定性 ACP 服务核对通用客户端，不调用真实模型。"""
 
 import importlib.util
+import copy
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import time
+import traceback
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from types import SimpleNamespace
 
 from acp_model import AcpModel, _ReviewClient, _stop_process
@@ -645,8 +647,16 @@ class AcpModelTests(unittest.TestCase):
 
     def test_configured_feedback_bound_keeps_the_fourth_invalid_reply_and_stops(self):
         callback = Mock(return_value="Correct the response schema only.")
-        with self.assertRaises(ModelFailure):
+        with self.assertRaises(ModelFailure) as raised:
             self.invoke_feedback("schema_forever", callback=callback, max_feedback_turns=3)
+        # 最后一次不再调用反馈，但真正的ACP末答仍须给具体schema原因；不能靠新增第五次请求把失败藏掉。
+        prefix = "ACP final output violates the response schema: "
+        self.assertTrue(str(raised.exception).startswith(prefix))
+        diagnostic = json.loads(str(raised.exception).removeprefix(prefix))
+        self.assertEqual(diagnostic["path"], ["accepted"])
+        self.assertEqual(diagnostic["constraint"], "type")
+        self.assertEqual(diagnostic["expected"], "boolean")
+        self.assertEqual(diagnostic["actual_type"], "str")
         self.assertEqual(len(self.captured_prompts()), 4)
         self.assertEqual(callback.call_count, 3)
         stage = self.root / "schema_forever/attempt"
@@ -844,6 +854,341 @@ class AcpModelTests(unittest.TestCase):
         with patch("acp_model.os.killpg", side_effect=PermissionError) as signal_group:
             asyncio.run(_stop_process(Finished()))
         signal_group.assert_not_called()
+
+
+@unittest.skipUnless(AVAILABLE, "ACP client dependencies are not installed")
+class AcpFinalDiagnosticTests(unittest.TestCase):
+    """AcpFinalDiagnosticTests 核对通用客户端的最终schema诊断，以及真实执行器对该原因的持久化。
+
+    只替换上游最终正文，真实run()仍写原答、严格解码并执行调用方schema；不调用真实Agent或重演完整反馈循环。
+    完整反馈次数由上方确定性ACP服务测试另行核对，不能把这里的一次模拟声称为服务或会话恢复验收。
+    """
+
+    def setUp(self):
+        """setUp() 为最终核验场景创建独立目录，每次调用另用新阶段，避免既有文件拒收遮住预期失败。"""
+        temporary = tempfile.TemporaryDirectory(prefix="clarity-final-schema-")
+        self.addCleanup(temporary.cleanup)
+        self.root, self.attempt = Path(temporary.name), 0
+
+    def invoke_final(self, value, schema, *, raw=None):
+        """invoke_final() 以确定性正文替换一次上游调用，并保存实际交付文本供逐字节读盘核对。"""
+        self.attempt += 1
+        self.stage = self.root / str(self.attempt)
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False) if raw is None else raw
+        self.final_text = text
+        client = AcpModel(["unused-final-fixture"])
+        with patch.object(AcpModel, "_invoke", new=AsyncMock(return_value=text)):
+            return client.run("Check the supplied response schema.", schema, self.stage)
+
+    def detail(self, error):
+        """detail() 要求实际异常走具体最终拒收路径，再解码元数据，普通ModelFailure不能冒充通过。"""
+        prefix = "ACP final output violates the response schema: "
+        self.assertTrue(str(error).startswith(prefix), str(error))
+        return json.loads(str(error).removeprefix(prefix))
+
+    def test_final_field_limit_reports_actual_values_and_preserves_private_output(self):
+        """test_final_field_limit_reports_actual_values_and_preserves_private_output() 复核2001/2000案例及拒收后的原答留存。
+
+        先用合法边界2000通过，再仅加一个字符；诊断必须指出同一字段和真实约束，不能由输入本就有错造成假通过。
+        schema实参保持不变；用含中文、缩进和尾部换行的最终文本逐字节核对output.json，不以JSON等价冒充文本未改写。
+        """
+        schema = {"type": "object", "properties": {"investigation": {"type": "object", "properties": {
+            "focus": {"type": "string", "maxLength": 2000}}}}}
+        valid = {"investigation": {"focus": "界" * 2000}}
+        self.assertEqual(self.invoke_final(valid, schema), valid)
+        candidate = {"investigation": {"focus": "界" * 2001}}
+        original_schema = copy.deepcopy(schema)
+        raw = json.dumps(candidate, ensure_ascii=False, indent=2) + "\n"
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final(candidate, schema, raw=raw)
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["path"], ["investigation", "focus"])
+        self.assertEqual(diagnostic["constraint"], "maxLength")
+        self.assertEqual(diagnostic["actual_type"], "str")
+        self.assertEqual(diagnostic["actual_length"], 2001)
+        self.assertEqual(diagnostic["expected"], 2000)
+        self.assertEqual(schema, original_schema)
+        self.assertEqual(json.loads((self.stage / "output.json").read_text()), candidate)
+        self.assertEqual((self.stage / "output.json").read_bytes(), raw.encode("utf-8"))
+        self.assertEqual((self.stage / "output.json").stat().st_mode & 0o777, 0o600)
+
+    def test_supplied_material_schema_keeps_array_and_field_coordinates(self):
+        """test_supplied_material_schema_keeps_array_and_field_coordinates() 用实际材料回包schema验证客户端没有写死代码调查字段。
+
+        合法材料答复先通过，再仅破坏第一条coverage的reason类型，定位必须保留coverage、数组下标及reason。
+        这验证结构诊断兼容材料入口，不声称材料语义或principles审查已经通过。
+        """
+        from material_check import response_schema
+        schema = response_schema()
+        candidate = {"snapshot_id": "fixture", "material_id": "example", "summary": "Checked.", "incomplete_reason": "",
+                     "coverage": [{"unit_id": "u1", "material_line": 1, "material_quote": "example",
+                                   "principle_line": 1, "principle_quote": "principle", "reason": "Checked."}], "findings": []}
+        self.assertEqual(self.invoke_final(candidate, schema), candidate)
+        candidate["coverage"][0]["reason"] = 7
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final(candidate, schema)
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["path"], ["coverage", 0, "reason"])
+        self.assertEqual((diagnostic["constraint"], diagnostic["expected"], diagnostic["actual_type"]),
+                         ("type", "string", "int"))
+
+    def test_sensitive_values_and_unknown_names_do_not_enter_message_or_exception_chain(self):
+        """test_sensitive_values_and_unknown_names_do_not_enter_message_or_exception_chain() 检查最终消息及完整异常链的敏感标记。
+
+        类型、枚举、常量和未知键子项都会令jsonschema异常含原文；诊断只取安全元数据，既不能直接打印也不能隐式挂回该异常。
+        原始回答按既有私有文件保留不是诊断泄露；这里另查输出内容，确认没有靠改写原答取得安全断言。
+        """
+        marker = "SYNTHETIC_SECRET_VALUE_"
+        cases = [
+            ("type", {"type": "object", "properties": {"choice": {"type": "boolean"}}}, {"choice": marker}),
+            ("enum", {"type": "object", "properties": {"choice": {"enum": [marker + "expected"]}}}, {"choice": marker}),
+            ("const", {"type": "object", "properties": {"choice": {"const": marker + "expected"}}}, {"choice": marker}),
+            ("dynamic_key", {"type": "object", "additionalProperties": {"type": "integer"}},
+             {marker + "\nunknown": marker}),
+        ]
+        for name, schema, candidate in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(ModelFailure) as raised:
+                    self.invoke_final(candidate, schema)
+                error = raised.exception
+                diagnostic = self.detail(error)
+                self.assertNotIn(marker, str(error))
+                self.assertEqual(len(str(error).splitlines()), 1)
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertNotIn(marker, "".join(traceback.format_exception(error)))
+                self.assertEqual(json.loads((self.stage / "output.json").read_text()), candidate)
+                self.assertEqual((self.stage / "output.json").read_bytes(), self.final_text.encode("utf-8"))
+                if name == "dynamic_key":
+                    self.assertEqual(diagnostic["path"], [{"property_index": 0, "name_length": len(marker + "\nunknown")}])
+
+    def test_additional_properties_reports_known_metadata_without_repeating_validation(self):
+        """test_additional_properties_reports_known_metadata_without_repeating_validation() 验证额外属性拒收仅使用已有元数据。
+
+        一个授权键和十一个未授权键混合；对象总条数已知，但验证异常未结构化暴露错项清单，不能把总数当多余数。
+        在真正验证完成后禁止诊断再次执行正则匹配，且敏感键名和值都不能进入消息。
+        """
+        marker = "SYNTHETIC_SECRET_VALUE_"
+        schema = {"type": "object", "patternProperties": {"^allowed-": {"type": "integer"}}, "additionalProperties": False}
+        self.assertEqual(self.invoke_final({"allowed-one": 1}, schema), {"allowed-one": 1})
+        candidate = {"allowed-one": 1, **{marker + str(index): marker for index in range(11)}}
+        from acp_model import _final_schema_failure
+
+        def format_without_matching(error, value, schema):
+            """format_without_matching() 只在诊断阶段禁止重复匹配，原始schema校验仍先正常执行。"""
+            with patch("re.search", side_effect=AssertionError("Diagnostics must not repeat pattern matching.")):
+                return _final_schema_failure(error, value, schema)
+
+        with patch("acp_model._final_schema_failure", side_effect=format_without_matching):
+            with self.assertRaises(ModelFailure) as raised:
+                self.invoke_final(candidate, schema)
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["constraint"], "additionalProperties")
+        self.assertEqual(diagnostic["actual_property_count"], 12)
+        self.assertEqual(diagnostic["unexpected_fields_status"], "not_provided_by_validator")
+        self.assertNotIn("unexpected_field_count", diagnostic)
+        self.assertNotIn("unexpected_fields", diagnostic)
+        self.assertNotIn(marker, str(raised.exception))
+
+    def test_candidate_numeric_values_are_not_repeated_in_diagnostics(self):
+        """test_candidate_numeric_values_are_not_repeated_in_diagnostics() 防止短数值通过显示预算进入拒收记录。
+
+        通用客户端不知道数字是否是凭据或个人标识，不能因它是有限浮点数或64位内整数就认定可以输出。
+        类型和违反的schema边界仍应准确，候选数值只留在原答，不进入消息、原因链或渲染异常。
+        """
+        for value in (1234567890123456, 731.125):
+            with self.subTest(actual_type=type(value).__name__):
+                schema = {"type": "object", "properties": {"amount": {"type": "number", "maximum": 1}}}
+                with self.assertRaises(ModelFailure) as raised:
+                    self.invoke_final({"amount": value}, schema)
+                error = raised.exception
+                diagnostic = self.detail(error)
+                self.assertEqual((diagnostic["path"], diagnostic["constraint"], diagnostic["expected"]),
+                                 (["amount"], "maximum", 1))
+                self.assertEqual(diagnostic["actual_type"], type(value).__name__)
+                self.assertNotIn("actual_value", diagnostic)
+                self.assertNotIn(str(value), str(error))
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertNotIn(str(value), "".join(traceback.format_exception(error)))
+
+    def test_actual_schema_branch_controls_whether_property_names_are_displayed(self):
+        """test_actual_schema_branch_controls_whether_property_names_are_displayed() 验证同名根properties不能替实际分支背书。
+
+        根properties许可config.mode，但allOf或引用分支通过动态键拒收mode的值；实际来源不明时两层都须按原对象序号定位。
+        这样不能仅因碰巧找到同名字段，就把动态分支中的键标成已经核实的固定字段名。
+        """
+        static = {"config": {"type": "object", "properties": {"mode": {}}}}
+        dynamic = {"properties": {"config": {"type": "object", "additionalProperties": {"type": "integer"}}}}
+        schemas = [
+            ("allOf", {"type": "object", "properties": static, "allOf": [dynamic]}),
+            ("reference", {"type": "object", "properties": static, "$defs": {"dynamic": dynamic}, "$ref": "#/$defs/dynamic"}),
+        ]
+        for name, schema in schemas:
+            with self.subTest(branch=name):
+                with self.assertRaises(ModelFailure) as raised:
+                    self.invoke_final({"config": {"mode": "invalid"}}, schema)
+                diagnostic = self.detail(raised.exception)
+                self.assertEqual(diagnostic["path"], [{"property_index": 0, "name_length": 6},
+                                                      {"property_index": 0, "name_length": 4}])
+                self.assertEqual((diagnostic["constraint"], diagnostic["expected"]), ("type", "integer"))
+
+    def test_display_limits_do_not_change_required_numeric_or_deep_path_rejection(self):
+        """test_display_limits_do_not_change_required_numeric_or_deep_path_rejection() 核对缺失项、数值及路径的显示预算。
+
+        检查十二项schema要求的预览及省略数、实际字符串长度、schema数值边界，以及十八层路径的截断。
+        候选数值不论大小都不回显，要求列表不能冒充缺项清单；本方法只核对拒收及诊断，不读取原答文件。
+        原答留存由本类字段预算与敏感内容测试分别读盘验证，不能拿共享行为冒充本方法的断言。
+        """
+        required = ["r" * 200, *[f"field-{index}" for index in range(11)]]
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final({required[0]: "present", required[1]: "present"}, {"type": "object", "required": required})
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual((diagnostic["required_field_count"], diagnostic["omitted_required_fields"]), (12, 4))
+        self.assertEqual(diagnostic["required_fields"][0], {"required_index": 0, "name_length": 200})
+        self.assertEqual(diagnostic["missing_fields_status"], "not_provided_by_validator")
+        self.assertNotIn("missing_field_count", diagnostic)
+        self.assertNotIn("r" * 200, str(raised.exception))
+        huge = 1 << 256
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final({"text": "x"}, {"type": "object", "properties": {"text": {"minLength": huge}}})
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["actual_length"], 1)
+        self.assertEqual(diagnostic["expected_omitted"], "numeric bound exceeds diagnostic display")
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final({"number": -huge}, {"type": "object", "properties": {"number": {"minimum": 1}}})
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["expected"], 1)
+        self.assertIn("actual_value_omitted", diagnostic)
+        self.assertNotIn(str(huge), str(raised.exception))
+        value, schema = "invalid", {"type": "integer"}
+        for depth in range(18):
+            name = "n" * 200 if depth == 17 else f"field-{depth}"
+            value, schema = {name: value}, {"type": "object", "properties": {name: schema}}
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final(value, schema)
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(len(diagnostic["path"]), 16)
+        self.assertEqual(diagnostic["omitted_path_segments"], 2)
+        self.assertEqual(diagnostic["path"][0], {"property_index": 0, "name_length": 200})
+
+    def test_false_subschemas_mark_unavailable_coordinates_as_unknown(self):
+        """test_false_subschemas_mark_unavailable_coordinates_as_unknown() 区分根对象位置与布尔false子schema漏报坐标。
+
+        固定验证库会在False分支提前生成错误，直接属性可能报告空路径，嵌套属性也可能只报告父路径。
+        保留报告前缀作线索，实际位置和未展示段数都标为未知，不把空前缀伪装成根对象失败或零缺口。
+        """
+        cases = [
+            ("direct", {"properties": {"denied": False}}, {"denied": "value"}),
+            ("nested", {"properties": {"config": {"properties": {"denied": False}}}}, {"config": {"denied": "value"}}),
+            ("composite", {"allOf": [False]}, {"x": 1}),
+        ]
+        for name, schema, candidate in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(ModelFailure) as raised:
+                    self.invoke_final(candidate, schema)
+                diagnostic = self.detail(raised.exception)
+                self.assertEqual(diagnostic["constraint"], "false_schema")
+                self.assertIsNone(diagnostic["path"])
+                self.assertIsNone(diagnostic["omitted_path_segments"])
+                self.assertEqual(diagnostic["path_status"], "unknown")
+                self.assertIn("reported_path_preview", diagnostic)
+
+    def test_property_name_failures_distinguish_the_key_from_its_containing_object(self):
+        """test_property_name_failures_distinguish_the_key_from_its_containing_object() 区分键名长度/模式与对象值校验。
+
+        propertyNames不把受检键加入实例路径；利用异常已有名字回查原对象序号，保留父路径，显式标明长度或类型描述键名。
+        同名的普通propertyNames属性是反向对照，不能因路径里出现该文字就把值错误误判为键名错误。
+        """
+        marker = "SYNTHETIC_PRIVATE_KEY_"
+        cases = [
+            ("root", {"propertyNames": {"maxLength": 3}}, {marker: 1}, [], "maxLength"),
+            ("nested", {"properties": {"config": {"propertyNames": {"pattern": "^[A-Z]+$"}}}},
+             {"config": {marker: 1}}, ["config"], "pattern"),
+            ("false", {"propertyNames": False}, {marker: 1}, [], "false_schema"),
+        ]
+        for name, schema, candidate, parent, constraint in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(ModelFailure) as raised:
+                    self.invoke_final(candidate, schema)
+                diagnostic = self.detail(raised.exception)
+                self.assertEqual(diagnostic["checked_subject"], "property_name")
+                self.assertEqual(diagnostic["parent_path"], parent)
+                self.assertEqual(diagnostic["path"], [*parent, {"property_index": 0, "name_length": len(marker)}])
+                self.assertEqual(diagnostic["constraint"], constraint)
+                self.assertEqual(diagnostic["actual_type"], "str")
+                if name == "root":
+                    self.assertEqual(diagnostic["actual_length"], len(marker))
+                self.assertNotIn(marker, str(raised.exception))
+                self.assertEqual(json.loads((self.stage / "output.json").read_text()), candidate)
+                self.assertEqual((self.stage / "output.json").read_bytes(), self.final_text.encode("utf-8"))
+        with self.assertRaises(ModelFailure) as raised:
+            self.invoke_final({"propertyNames": "long"}, {"properties": {"propertyNames": {"maxLength": 3}}})
+        diagnostic = self.detail(raised.exception)
+        self.assertEqual(diagnostic["checked_subject"], "value")
+        self.assertEqual(diagnostic["path"], ["propertyNames"])
+
+    def test_other_failure_paths_are_not_reclassified_as_final_schema_rejection(self):
+        """test_other_failure_paths_are_not_reclassified_as_final_schema_rejection() 区分候选schema拒收与解析、传输或schema定义故障。
+
+        新诊断仅接最终validate(result)的ValidationError，不能把整个run()的通用兜底替换为schema失败。
+        每个场景核对专用消息或保留的底层异常类型，并确认未调用诊断器，不能用同一句通用消息冒充原因检查。
+        """
+        with patch("acp_model._final_schema_failure") as formatter:
+            with self.assertRaisesRegex(ModelFailure, "ACP final output must be a JSON object"):
+                self.invoke_final([], {"type": "object"})
+            with self.assertRaisesRegex(ModelFailure, "ACP invocation or structured answer failed") as raised:
+                self.invoke_final(None, {"type": "object"}, raw="not json")
+            self.assertIsInstance(raised.exception.__cause__, json.JSONDecodeError)
+            with self.assertRaisesRegex(ModelFailure, "ACP invocation or structured answer failed") as raised:
+                self.invoke_final({}, {"type": "not-a-schema-type"})
+            import jsonschema
+            self.assertIsInstance(raised.exception.__cause__, jsonschema.SchemaError)
+            client = AcpModel(["unused-final-fixture"])
+            with patch.object(AcpModel, "_invoke", new=AsyncMock(side_effect=ModelFailure("Synthetic transport failure"))):
+                with self.assertRaisesRegex(ModelFailure, "Synthetic transport failure"):
+                    client.run("A prompt", SCHEMA, self.root / "transport")
+            formatter.assert_not_called()
+
+    def test_worker_persists_the_specific_final_reason_without_candidate_content(self):
+        """test_worker_persists_the_specific_final_reason_without_candidate_content() 让真实执行器保存客户端的具体拒收原因。
+
+        两路首审都经真实run()拒收同一错误类型，再由execute()保存单路及整体interrupted记录；不能只检查内存异常。
+        最小桥接只适配阶段调用参数，省略原生会话和工具；这不是完整模型传输或恢复验收，也不允许失败冒充clear。
+        """
+        import review_tasks as tasks
+        from review_snapshot import freeze_snapshot
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "app.py").write_text("value = 1\n")
+        snapshot = freeze_snapshot(repo, self.root / "state", includes=["app.py"])
+        directory = self.root / "state/tasks/final-schema"
+        request = {"snapshot_id": "final-schema", "tree": snapshot.tree, "baseline_tree": snapshot.baseline_tree,
+                   "snapshot_root": str(snapshot.root), "repository": {"worktree_root": str(repo)},
+                   "rules": {"rules.md": {"text": "Check the selected source."}}, "responses": [], "config": {"reviewers": 2}}
+        tasks.save(directory / "request.json", request)
+        marker = "SYNTHETIC_SECRET_VALUE_"
+
+        class FinalClient:
+            """FinalClient 只把阶段接口转交真实通用客户端，调用正文由下方统一替换。"""
+            def run(self, prompt, schema, stage, **options):
+                """run() 忽略本测试不用的上下文选项，保留真实最终校验和异常传播。"""
+                return AcpModel(["unused-final-fixture"]).run(prompt, schema, stage)
+
+        with patch.object(AcpModel, "_invoke", new=AsyncMock(return_value=json.dumps({"snapshot_id": [marker]}))):
+            result = tasks.execute(directory, client_factory=lambda config: FinalClient())
+        saved = tasks.load(directory / "result.json")
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(saved["status"], "interrupted")
+        self.assertNotIn(marker, json.dumps(saved))
+        self.assertIn("ACP final output violates the response schema", saved["incomplete_reason"])
+        self.assertEqual(set(saved["stages"]), {"reviewer-1", "reviewer-2"})
+        for stage in saved["stages"].values():
+            self.assertEqual(stage["status"], "interrupted")
+            self.assertTrue(stage["reason"].startswith("ModelFailure: "))
+            diagnostic = self.detail(ModelFailure(stage["reason"].removeprefix("ModelFailure: ")))
+            self.assertEqual((diagnostic["path"], diagnostic["constraint"], diagnostic["actual_type"]),
+                             (["snapshot_id"], "type", "list"))
 
 
 if __name__ == "__main__":

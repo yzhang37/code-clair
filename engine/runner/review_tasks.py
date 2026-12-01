@@ -1,4 +1,15 @@
-"""review_tasks.py 固定版本的代码审核任务；前台等待与实际审核生命周期分开。"""
+"""review_tasks.py 用 Python 调度和保存固定版本的审核，前台等待与审核生命周期分开。
+
+执行关系是独立首审并行完成后进入交叉反证，再进入最终汇总。
+首审、交叉反证和汇总分别调用 Agent；本模块负责交付材料、机械核验、进度落盘和状态归并。
+这里没有另一个负责转述所有消息的“总 Clarity AI”，交叉反证也不会自动找原首审对话。
+每个阶段自主选择调查顺序，通过只读工具取得冻结源码；用户后续编辑不会混进本次判断。
+
+调查记录、逐目标结论、发现及其解除依据分别表示在途工作、完成范围和问题去向。
+读取某文件或保存其调查证据，不等于该文件已经形成有效审核结论。
+当前部分回包仍须交代所有已有发现的去向，尚不是只发送变化项便由程序补齐其余记录的协议。
+该限制和纠错预算写在实际检查点旁；不能把保存了原始记录、会话恢复或合法 JSON 当成审核通过。
+"""
 
 from __future__ import annotations
 
@@ -170,7 +181,11 @@ def in_scope(snapshot, issue):
 
 
 def stage_schema():
-    """stage_schema() 增加逐项语义结论与 partial 状态，保留原有 finding 的全部证据字段。"""
+    """stage_schema() 在原有发现证据格式上增加逐目标结论、partial 状态和可选调查检查点。
+
+    assessments 记录目标的语义结论，findings 记录待核实问题，investigation 保存尚未收口的调查。
+    三者不能互相代替；格式合法后还要经过原文、范围、结论一致性与历史发现去向的检查。
+    """
     from review import schema
     result = copy.deepcopy(schema())
     result["properties"]["status"]["enum"] = ["clear", "issues", "partial"]
@@ -182,10 +197,17 @@ def stage_schema():
         "required": ["path", "status", "reason"], "additionalProperties": False}}
     result["required"].append("assessments")
     # 旧任务回包仍可读取；新的在途记录只供同一调查接续，不能替代逐目标结论。
+    # make_prompt() 会把已保存的 investigation 再交给本阶段或后续阶段；保留摘要和证据位置，避免反复携带整份源码。
+    # 焦点及每条文字最多 2000 字符，事实、问题和下一步列表各最多 20 条，证据位置最多 40 条；总量另由 validate_reply() 核对。
+    # 这些是项目交接预算，采用记录未给出精确取值的测算依据；不能据此宣称最优容量、服务商硬限制或整次请求不会超限。
+    # 调整时须一起核对本处、validate_reply() 的总量门槛和 make_prompt() 的提示；放大允许携带更多重复输入，收紧会更早拒收摘要。
     result["properties"]["investigation"] = {"type": "object", "properties": {
         "focus": {"type": "string", "maxLength": 2000},
         **{key: {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 2000}}
            for key in ("established_facts", "open_questions", "next_steps")},
+        # evidence 为调查摘要保留可回查的冻结文件、版本和行段，供续审复核及排错，避免下一轮只有无法核对的“已检查”描述。
+        # 它独立于 findings 中的问题引文：还未形成问题或完整目标结论时，也能交接调查所依据的源码位置。
+        # 此数组可以为空，不要求逐行列举，也不扩大必审范围；有引用时才核对位置与授权，不能用它证明已经读完或审完。
         "evidence": {"type": "array", "maxItems": 40, "items": {"type": "object", "properties": {
             "path": {"type": "string"}, "version": {"type": "string", "enum": ["current", "baseline"]},
             "start_line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1}},
@@ -196,57 +218,222 @@ def stage_schema():
 
 
 def correction_feedback(candidate, errors, request, sources):
-    """correction_feedback() 精确指出缺字段及原文差异，请模型重交而不自动改写引文或放宽规则。"""
+    """correction_feedback() 将上游已发现的错误整理为同会话重交提示，不修改候选回包。
+
+    先给出修正任务与错误信息；候选结构可读取时，再补类别选择和源码、正式规则引文的对照依据。
+    本地 schema、调查总量与引用诊断保留自身已限定的定位和边界，其它错误和辅助预览沿用有界展示预算。
+    类别只展示完整标识，省略项须回原 findings 取完整值；长行摘录标明截断，不冒充完整原文。
+    缺少可用字段或位置时不猜测修正依据；提示文本不代表回包已获接受，也不决定审核通过。
+    重新核验、同会话调用和进度保存由调用链负责，本函数只返回反馈文本。
+    """
     lines = ["Return one corrected JSON object under the original schema using the SAME source evidence and semantic judgments.",
              "A complete JSON object may report partial work. Do not change source or rules, invent completion, or seek a clear verdict."]
-    lines.extend(str(error)[:800] for error in errors[:8])
+    # 每轮最多展示 8 条上游错误，普通消息取前 800 字符，避免损坏回包产生的长消息反复占用输入；这不是完整错误清单或源码范围限制。
+    # schema 诊断已限制分组和未知字段位置预览，引用诊断保留精确位置；完整交付它们，避免再次截断实际边界。
+    # TODO: 普通错误的条数和字符预算仍会静默省略内容，须补清已显示与省略范围，不能将本函数称为完整错误清单。
+    for error in errors[:8]:
+        detail = str(error)
+        lines.append(detail if detail.startswith(("investigation.evidence[", "investigation checkpoint:", "review reply schema:")) else detail[:800])
+    # 回包尚未成形或 findings 不是列表时，只返回已有错误，不能据坏结构臆造类别或原文提示。
     if isinstance(candidate, dict) and isinstance(candidate.get("findings"), list):
+        # 当前展示类别须来自本包保留的发现；空类别本身需要纠错，不能作为一个可选标识再推荐回去。
         categories = sorted({item["category"] for item in candidate["findings"] if isinstance(item, dict)
-                             and isinstance(item.get("category"), str)})
+                             and isinstance(item.get("category"), str) and item["category"].strip()})
         if categories:
-            lines.append("current_category must exactly equal one retained category identifier: " +
-                         json.dumps([value[:160] for value in categories[:32]], ensure_ascii=False))
+            lines.append("current_category must exactly equal a complete category value in the retained findings.")
+            # 最多预览 32 个、不超过 160 字符的完整标识；不能截短标识制造一个不属于 findings 的“可选值”。
+            # 这只是显示预算，不限制合法 category 的长度；省略时须明确指向原回包中的完整字段。
+            displayed = [value for value in categories if len(value) <= 160][:32]
+            if displayed:
+                lines.append("Retained category identifiers (complete values; preview): " +
+                             json.dumps(displayed, ensure_ascii=False))
+            # 全部超长或类别过多时，预览不是穷尽清单；明示省略，避免把未展示的合法类别误当成不存在。
+            if len(displayed) < len(categories):
+                lines.append("Some retained category identifiers were omitted from this preview because of display limits "
+                             "(at most 32 identifiers of at most 160 characters each). "
+                             "Read the full category values in the retained findings; do not shorten them.")
+        # 仅为前 12 项发现补辅助摘录，避免重交时重复携带整份发现清单；未补摘录不表示该项已通过核验。
         for index, issue in enumerate(candidate["findings"][:12]):
+            # 单项仍可能不是对象，没有可定位字段时只保留上游错误，不能据此制造摘录。
             if not isinstance(issue, dict):
                 continue
+            # 源码与正式规则是两条独立证据链，分别取各自原文，不能用项目源码替代规则引文。
             for kind, path_key, line_key, quote_key, source in (
                     ("code", "path", "line", "code_quote", sources),
                     ("rule", "rule_path", "rule_line", "rule_quote", request["rules"])):
                 path, line, quote = issue.get(path_key), issue.get(line_key), issue.get(quote_key)
+                # 缺少路径、整数行号或引文时，没有可靠坐标可补对照；保留上游错误，不猜另一段内容来填空。
                 if not isinstance(path, str) or type(line) is not int or not isinstance(quote, str):
                     continue
                 text = (source.get(path, {}) or {}).get("text") or ""
                 original = text.splitlines()
+                # 只有行确实存在且引文不是该行子串时，才补可核对的原文；位置无效不能擅自换到别行修正。
                 if 1 <= line <= len(original) and quote not in original[line - 1]:
-                    lines.append(f"findings[{index}].{quote_key}: use an exact substring of the original {kind} line "
-                                 f"{path}:{line}: " + json.dumps(original[line - 1][:1600], ensure_ascii=False))
+                    original_line = original[line - 1]
+                    # 最多展示前 1600 字符以限制重复原文，长行必须明示截断，让模型回读完整冻结行后自行纠正引用。
+                    excerpt = original_line[:1600]
+                    hint = (f"findings[{index}].{quote_key}: use an exact substring of the original {kind} line "
+                            f"{path}:{line}: " + json.dumps(excerpt, ensure_ascii=False))
+                    if len(original_line) > len(excerpt):
+                        hint += " (excerpt truncated to the first 1600 characters; re-read the full frozen line before correcting the quote.)"
+                    lines.append(hint)
     return "\n".join(lines)
 
 
+def schema_diagnostic(errors, *, root, prefix):
+    """schema_diagnostic() 整理有界 schema 诊断，保留必要长度及有界坐标数值，不回显候选文字或未知键名。
+
+    调用方在已有错误时给出固定前缀和路径根；本函数只格式化，不决定核验、保存或审核结果。
+    同一位置同一约束合并，最多显示八组并明示省略；缺失字段一次列齐，长度类错误给实际值与上限。
+    未知键也可能包含敏感文字，因此按收到对象的键顺序以零基序号定位，只给名字长度和 schema 允许字段。
+    仅对已展示的 minimum 违规补数值诊断，当前适用于 investigation.evidence 的 start_line/end_line。
+    此时 Python int 的绝对值位宽不超过64才报告原值，其他数值说明省略；仅类型失败时不附数值或省略原因。
+    这些展示边界不改变 schema 的许可或拒收。
+    前缀和预期约束来自调用代码及固定 schema；不采用可能回显候选内容的 jsonschema 错误正文。
+    八组只限制输出；本层仍聚合全部错误并扫描展示对象的键以精确统计省略数，成本不含上游schema校验。
+    """
+    # required 会为同一对象的每个缺失字段各给一条错误；按位置和约束合并后，一次列出全部缺失字段。
+    # 当前回包 schema 没有组合分支，同一位置同一约束对应同一要求，不会合并不同分支的约束。
+    # E条错误各以固定深度路径入表，G组全部转列表后才取八组；后面的未知键统计扫描展示对象共K个键。
+    # 按字典查询均摊常数计，本层时间O(E+G+K+J)、额外空间O(G+K+J)，J为诊断字符数；不含输入错误表和上游验证。
+    # 精确省略计数需要全量扫描，八组不是扫描或内存上限；未知键列表也先暂存全部未知项，再取前八项。
+    grouped = {(tuple(error.absolute_path), error.validator): error for error in errors}
+    shown = list(grouped.values())[:8]
+    lines = [f"{prefix} schema_errors={len(errors)}; diagnostic_groups={len(grouped)}; "
+             f"shown_diagnostics={len(shown)}; omitted_diagnostics={len(grouped) - len(shown)}."]
+    for error in shown:
+        # 当前固定 schema 只沿已知字段或数组下标下钻，未知键停在 additionalProperties 的父对象，不进入路径。
+        # JSON 回包已解码成 Python 对象，actual_type 使用类型名，避免为说明类型而回显字段内容。
+        detail = {"path": [*root, *error.absolute_path], "constraint": error.validator,
+                  "expected": error.validator_value, "actual_type": type(error.instance).__name__}
+        if error.validator in {"maxLength", "minLength", "maxItems", "minItems"}:
+            # 只有长度/条数约束失败才报告 len；类型错误不能把错误类型的长度当成字段预算计量值。
+            detail["actual_length"] = len(error.instance)
+        elif error.validator == "required":
+            detail["missing_fields"] = [name for name in error.validator_value if name not in error.instance]
+        elif error.validator == "additionalProperties":
+            # 对照原回包的键顺序，从0计数，才能在不复制不可信键名的情况下精确指出要检查哪一项。
+            # 位置预览最多八项并明示省略，允许字段来自固定 schema，不放宽未知字段的拒收条件。
+            allowed = error.schema.get("properties", {})
+            unexpected = [(index, name) for index, name in enumerate(error.instance) if name not in allowed]
+            detail["allowed_fields"] = list(allowed)
+            detail["unexpected_field_count"] = len(unexpected)
+            detail["unexpected_fields"] = [
+                {"property_index": index, "name_length": len(name)} for index, name in unexpected[:8]]
+            detail["omitted_unexpected_fields"] = max(0, len(unexpected) - 8)
+        elif error.validator == "minimum":
+            # 当前仅 investigation.evidence[*].start_line/end_line 声明 minimum: 1；findings 的问题引文行号没有此约束。
+            # 本条下限诊断展示小整数以便核对，绝对值最多20位十进制数字，避免异常长整数撑大反馈。
+            # 只展示 Python int，且用位宽判断而不先展开文本；浮点数即便数学上为整数也省略，避免无穷等值破坏诊断JSON。
+            if type(error.instance) is int and error.instance.bit_length() <= 64:
+                detail["actual_value"] = error.instance
+            else:
+                detail["actual_value_omitted"] = ("integer magnitude exceeds 64-bit diagnostic display"
+                                                  if type(error.instance) is int else "numeric display requires a Python int")
+        # ASCII 转义使诊断保持单行JSON；调查原文的总量计量仍用 ensure_ascii=False，不能混用两种口径。
+        lines.append(json.dumps(detail, ensure_ascii=True))
+    return "\n".join(lines)
+
+
+def investigation_diagnostic(investigation):
+    """investigation_diagnostic() 为调查结构错误或总量超限生成可定位的英文诊断，合法时返回 None。
+
+    schema 失败复用字段诊断，并保持总量未计算的原有短路关系，不能用12000预算冒充实际计量值。
+    结构合格后只序列化计量一次，超限时给出实际字符数；本函数不裁剪调查、保存进度或改变核验门槛。
+    """
+    import jsonschema
+    errors = list(jsonschema.Draft202012Validator(stage_schema()["properties"]["investigation"]).iter_errors(investigation))
+    if errors:
+        return schema_diagnostic(errors, root=("investigation",),
+                                 prefix="investigation checkpoint: schema validation failed; "
+                                        "actual_serialized_characters=not_evaluated; max_serialized_characters=12000;")
+
+    # 单项合格仍可能累计过大；按既有 JSON 方式计量整份 investigation，包含键、标点、空格和转义。
+    # ensure_ascii=False 按 Python Unicode 字符计数，不是 UTF-8 字节或 token；此预算不限制源码或整次请求。
+    characters = len(json.dumps(investigation, ensure_ascii=False))
+    if characters > 12000:
+        return ("investigation checkpoint: serialized character limit exceeded; "
+                f"actual_serialized_characters={characters}; max_serialized_characters=12000.")
+    return None
+
+
 def validate_reply(output, request, snapshot, sources):
-    """validate_reply() 核对本批有效结论与原文证据，不要求读取所有字节才能保存进度。"""
+    """validate_reply() 核对单次回包并返回有限修订后的副本，不修改传入回包。
+
+    调查记录只允许引用授权的冻结原文；本批目标结论须与 covered_paths、状态及保留发现一致。
+    调查结构错误交付字段位置、约束和必要长度；结构合格后，总量超限交付实际序列化字符数。
+    关联路径的额外 assessment 不计入必审覆盖，但其 findings 仍接受原文核验。
+    冻结清单标为不可读的目标改记 not_reviewable；可读源码不能借此跳过语义判断。
+    代码与正式规则引文交由共享 validate() 核对，覆盖参数使用本批有效目标而非全阶段目标。
+    声称 pre_existing 却没有相符基线引文时，仅降为 uncertain 并清零 baseline_line，保留该发现。
+
+    不满足核验条件时拒收，不自动改写引文或替模型判定规则是否被违反。
+    本函数不保存检查点、不合并历史进度，也不确认全阶段完成；这些工作由 run_stage() 负责。
+    """
     from review import Incomplete, validate
     required = set(stage_schema()["properties"]) - {"investigation"}
     if not isinstance(output, dict) or not required <= set(output) or set(output) - required - {"investigation"}:
         raise Incomplete("A code-review reply lacks required fields.")
     output = copy.deepcopy(output)
     if "investigation" in output:
-        import jsonschema
-        errors = list(jsonschema.Draft202012Validator(stage_schema()["properties"]["investigation"]).iter_errors(output["investigation"]))
-        if errors or len(json.dumps(output["investigation"], ensure_ascii=False)) > 12000:
-            raise Incomplete("Investigation checkpoint must match its bounded schema (12000 characters).")
-        for evidence in output["investigation"]["evidence"]:
+        # 结构与总量诊断在同一接点拒收，预检也复用相同口径；这里只形成纠错信息，不把坏调查写入进度。
+        diagnostic = investigation_diagnostic(output["investigation"])
+        if diagnostic:
+            raise Incomplete(diagnostic)
+
+        # 坐标核验和错误定位用于交接纠错及事后排错，仅存在位置不能有效帮助确认摘要事实或代码的语义判断。
+        for evidence_index, evidence in enumerate(output["investigation"]["evidence"]):
+            # 申报位置取自本次回包，后面的实际行数和不可读原因取自冻结原文；保留两侧运行值，才能解释哪里不符。
+            location = (
+                f"investigation.evidence[{evidence_index}]: "
+                f"path={evidence['path']!r}, version={evidence['version']!r}, "
+                f"reported_range={evidence['start_line']}-{evidence['end_line']}"
+            )
+
+            # 新旧版本的同名文件可能内容、行数或存在性不同；只查回包声明的冻结版本，不自动借另一版来补证据。
             files = snapshot.files if evidence["version"] == "current" else snapshot.baseline_files
-            if (evidence["path"] not in files or evidence["end_line"] < evidence["start_line"]
-                    or (not snapshot.follow_context and evidence["path"] not in snapshot.target_paths)):
-                raise Incomplete("Investigation evidence must refer to the permitted frozen source.")
+
+            # 清单存在性、区间有效性和引用授权分别核对，避免把“文件存在”误当成“这一版本的这一段已获准引用”。
+            # 路径写错、混入别处的文件或引用了未交付的版本时，本次清单没有对应证据，不能靠文件名推定其存在。
+            # 另一版有同名文件也不能替代；这里拒收的是本批引用回包，不是据此认定项目代码违反正式规则。
+            if evidence["path"] not in files:
+                raise Incomplete(f"{location}: path is not present in the frozen {evidence['version']} source manifest.")
+
+            # schema 已保证起止行号为正整数；这里处理起止颠倒，不能擅自交换两端来猜测模型原本要引用哪段内容。
+            if evidence["end_line"] < evidence["start_line"]:
+                raise Incomplete(f"{location}: end_line={evidence['end_line']} is less than "
+                                 f"start_line={evidence['start_line']}; require start_line <= end_line.")
+
+            # 关闭关联追踪时，调用方只授权所选目标；即使其他文件在冻结清单里，也不能越过这个边界取证。
+            # 开启追踪才放行这些关联引用；是否属于必审及阻断范围仍由冻结目标和 in_scope() 决定。
+            if not snapshot.follow_context and evidence["path"] not in snapshot.target_paths:
+                raise Incomplete(f"{location}: path is outside selected target_paths while follow_context=false.")
+
+            # 先排除版本、区间和授权问题，再取得该版本的冻结正文及行数；用户正在编辑的工作区不能用来修正旧快照的引用。
             record = sources.version(evidence["path"], evidence["version"])
-            if not record.get("readable") or evidence["end_line"] > record["line_count"]:
-                raise Incomplete("Investigation evidence must cite existing lines of readable frozen source.")
+
+            # 二进制、链接、子模块或解码失败的对象可能存在，却没有可核对的文本行，不能据此接受行号证据。
+            # 这是材料可读性限制；保留具体原因供接收方重选证据或说明限制，不把它伪装成代码违规结论。
+            if not record.get("readable"):
+                raise Incomplete(f"{location}: frozen source is not readable "
+                                 f"(reason={record.get('reason', 'unsupported content')!r}); line evidence requires readable text.")
+
+            # 例如冻结正文只有 343 行却引用 315–354：起点存在也不能使越过末尾的部分成为有效原文。
+            # 按这一冻结版本的真实行数拒收并要求重读，不把 354 自动截成 343 来替模型选择引用。
+            if evidence["end_line"] > record["line_count"]:
+                raise Incomplete(f"{location}: end_line={evidence['end_line']} exceeds "
+                                 f"actual_line_count={record['line_count']}; re-read the frozen source and correct the citation.")
+
             ranges = snapshot.line_ranges.get(evidence["path"])
+            # 只授权当前文件的若干片段且关闭追踪时，文件名命中还不够，整段引用必须落在同一个获准闭区间内。
+            # 例如只选 10–20、30–40 行，不能用 15–35 的引用跨过中间未授权的行；未指定行段时则保留整文件范围。
+            # baseline 用于核对旧版，增删行会改变两版坐标，故不套用当前行段；旧版仍须通过上面的目标、可读性及行数校验。
+            # 开启追踪时可取所选行外的关联上下文；这里放行的是取证范围，不能据此扩大必审或阻断范围。
             if evidence["version"] == "current" and not snapshot.follow_context and ranges and not any(
                     start <= evidence["start_line"] <= evidence["end_line"] <= end for start, end in ranges):
-                raise Incomplete("Investigation evidence exceeds the selected line range.")
+                raise Incomplete(f"{location}: citation exceeds the selected current line range; "
+                                 f"selected_line_ranges={json.dumps(ranges, ensure_ascii=False)}; "
+                                 "the entire citation must fit within one selected interval while follow_context=false.")
     assessments = output["assessments"]
     if not isinstance(assessments, list):
         raise Incomplete("Per-target assessments must be an array.")
@@ -264,6 +451,7 @@ def validate_reply(output, request, snapshot, sources):
             raise Incomplete("An assessment has an invalid target, status, or rationale.")
         entry = snapshot.files.get(item["path"], snapshot.baseline_files.get(item["path"], {}))
         if not entry.get("readable"):
+            # 用冻结材料的可读性限制“已审”声明，避免把无法取得文本的目标写成通过；限制本身不证明有无违规。
             item["status"] = "not_reviewable"
             item["reason"] = "Content limitation: " + entry.get("reason", "unsupported content") + "; no text semantic approval was issued."
         if item["status"] == "not_reviewable":
@@ -286,6 +474,7 @@ def validate_reply(output, request, snapshot, sources):
         raise Incomplete("An issues verdict needs retained finding evidence.")
     if output["status"] == "clear" and any(in_scope(snapshot, item) for item in output["findings"]):
         raise Incomplete("A clear verdict cannot retain blocking target findings.")
+    # 共享校验器不接受 partial，且按任意 finding 判断 issues；只转换传入状态，不改本包的阶段状态或阻断归属。
     base["status"] = "issues" if output["findings"] else "clear"
     validate(base, request["snapshot_id"], seen, sources, request["rules"])
     if set(output["unresolved_ids"]) - {item["id"] for item in output["findings"]}:
@@ -308,13 +497,21 @@ def validate_reply(output, request, snapshot, sources):
             lines = (old.get("text") or "").splitlines()
             if (not isinstance(line, int) or isinstance(line, bool) or not 1 <= line <= len(lines)
                     or issue["code_quote"] not in lines[line - 1]):
+                # 原文引用已经核对；基线只决定是否能证明“旧有”，证据不足则降低来源确信，保留发现供后续语义复核。
                 issue["origin"], issue["baseline_line"] = "uncertain", 0
                 issue["origin_reason"] += " Baseline evidence does not establish the claimed origin; origin remains uncertain."
     return output
 
 
 def make_prompt(request, snapshot, role, remaining, prior, progress):
-    """make_prompt() 交付规则、边界及已保存进度，让 reviewer 自选调查路线而不安排固定必读清单。"""
+    """make_prompt() 将本次正式规则、冻结边界和阶段进度交给 Agent，由它自主决定调查路线。
+
+    required_targets 是整阶段必须形成结论的集合，remaining_targets 仅排除已有有效目标结论的路径。
+    看过关联源码不自动缩小 remaining_targets；一次回包可以同时交付多个目标的有效结论。
+    首审不接收另一位首审意见，交叉反证接收全部首审记录，汇总接收首审与交叉反证记录。
+    源码通过冻结工具按需取得；这里的 compact 只缩减记录投影，仍携带完整 findings 和调查摘要。
+    本函数每次重新交付规则、前序记录及自身检查点，并没有只传本轮变化的通讯协议。
+    """
     from review import numbered
     rules = {path: numbered(value["text"]) for path, value in request["rules"].items()}
     def compact(review):
@@ -323,6 +520,7 @@ def make_prompt(request, snapshot, role, remaining, prior, progress):
                 "unresolved_ids": review.get("unresolved_ids", []), "complete": review.get("complete", False),
                 "investigation": review.get("investigation", {}),
                 "summary": review.get("summary", ""), "incomplete_reason": review.get("incomplete_reason", "")}
+    # 前序阶段的意见只是待检验材料；角色说明要求自行找反证，不以多数意见代替语义核查。
     packet = {"snapshot_id": request["snapshot_id"], "target_repository": request["repository"],
               "tree": snapshot.tree, "baseline_tree": snapshot.baseline_tree,
               "required_targets": snapshot.target_paths, "remaining_targets": remaining,
@@ -406,6 +604,7 @@ def work_signature(review):
     investigation = review.get("investigation") or {}
     notes = {key: sorted({" ".join(item.split()) for item in investigation.get(key, []) if item.strip()})
              for key in ("established_facts", "open_questions", "next_steps")}
+    # 去重排序后的证据位置也参与工作签名和停滞判断；这是实际续审状态，作用不只是在日志里展示。
     evidence = sorted({json.dumps(item, sort_keys=True) for item in investigation.get("evidence", [])})
     findings = sorted({json.dumps(item, sort_keys=True, ensure_ascii=False) for item in review.get("findings", [])})
     resolved = sorted({json.dumps(item, sort_keys=True, ensure_ascii=False) for item in review.get("resolved", [])})
@@ -413,7 +612,20 @@ def work_signature(review):
 
 
 def run_stage(directory, request, snapshot, name, role, prior, client):
-    """run_stage() 每次有效回包即保存逐项目结论；暂停或故障保留已完成部分，不把部分当通过。"""
+    """
+    run_stage() 在同一冻结版本上续作一个阶段，以已保存的目标结论确定剩余范围。
+
+    候选先整包通过 validate_reply()，其中包括调查引用、目标结论、覆盖和发现一致性，随后才可保全发现。
+    因而“先保全”相对于后续累计台账检查，并不是逐条挑出任何局部有效 finding 后立即保存。
+    同会话反馈通过本包、聚合台账、旧发现去向及本轮可接受条件后，先保存目标结论、调查和发现处置。
+    这个检查点保持 complete=False，使调用尾部故障仍能接续已核验进度，而不冒充阶段完成。
+    client.run() 正常返回后再次核验并收口；反馈与正常返回共用本次调用的轮次基线，不按保存次数重复计轮。
+
+    partial 保存进展后继续；非 partial 还须覆盖全部目标且逐项状态与保留发现一致，才写 complete。
+    暂停在回合开始或 partial 保存后响应；连续两轮没有新目标结论或调查、发现处置进展时中断。
+    恢复沿用已保存的结论与调查；完整覆盖且 complete 的阶段直接返回，不重跑该阶段。
+    complete 只表示当前阶段收口，整轮结果由 execute() 在所有必要阶段完成后形成。
+    """
     from review import Incomplete, account_for
     progress_path = directory / "stages" / (name + ".json")
     progress = load(progress_path) if progress_path.exists() else {"assessments": [], "findings": [], "resolved": [], "unresolved_ids": [], "round": 0, "complete": False}
@@ -421,15 +633,23 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
     progress["stalled_rounds"] = 0
     sources = LazySources(snapshot)
     while True:
+        # 完成依据是已落盘的 assessment，而不是读取过的路径或读到的行数；后者不能充当代码结论。
         completed = {item["path"] for item in progress["assessments"]}
         remaining = [path for path in snapshot.target_paths if path not in completed]
+        # 已完成检查点写入后，即使后续发布失败，恢复也直接复用，不为重新发布而再次调用模型。
         if not remaining and progress.get("complete"):
             return progress
         if (directory / "pause.request").exists():
             raise TaskPaused("Task paused at a saved stage checkpoint.")
         previous_work = work_signature(progress)
+        # 一次调用可先在反馈中保存，再在正常返回时收口；轮次和停滞数都从本轮起点计算，不能按保存次数累加。
+        round_number = progress["round"] + 1
+        stalled_rounds = progress.get("stalled_rounds", 0)
+        # 本轮见过的发现身份一直用于去向核对；即使中间检查点已保存解除，最后的回包也不能悄悄遗漏该处置。
+        known_findings = {item["id"]: item for item in
+                          [*progress["findings"], *(finding for review in prior for finding in review.get("findings", []))]}
         stage_status(directory, name, "running")
-        round_dir = directory / "stages" / name / (str(progress["round"] + 1) + "-" + str(time.time_ns()))
+        round_dir = directory / "stages" / name / (str(round_number) + "-" + str(time.time_ns()))
         round_dir.mkdir(parents=True, exist_ok=True)
         context = {"snapshot_root": str(snapshot.root), "current_files": snapshot.files,
                    "baseline_changed_files": snapshot.baseline_files, "target_paths": snapshot.target_paths,
@@ -438,6 +658,10 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
         prompt = make_prompt(request, snapshot, role, remaining, prior, progress)
 
         def qualify_reply(answer):
+            """qualify_reply() 为首审发现加阶段前缀，避免独立审核员使用相同 ID 时互相覆盖。
+
+            交叉反证和汇总沿用原 ID 才能追踪去向；加前缀不改变证据或语义判断。
+            """
             if role == "reviewer":
                 prefix = name + ":"
                 def qualify(value):
@@ -450,16 +674,67 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
             return answer
 
         def retain_findings(answer):
+            """retain_findings() 先保全原文核验已通过的发现，不代表整个回包或阶段已经接受。
+
+            调用前须整包通过 validate_reply()，其前置错误也可能阻止本包其它发现进入这里。
+            合并顺序为已保存发现、前序阶段发现、本包发现，后出现的同 ID 内容覆盖前项。
+            本函数只保全发现；目标结论、调查和处置由后续完整检查点一起提交。
+            """
             # 引用通过核验的事实先留作待核验发现；后面的台账、ID 交代或重交失败不能抹掉它们。
+            known_findings.update({item["id"]: item for item in answer["findings"]})
             if not answer["findings"]:
+                # 可能是无问题的部分结论，也可能是旧问题已被合法解除；没有保留发现不等于没有新进度。
                 return
-            previous = [*progress["findings"], *(f for p in prior for f in p.get("findings", []))]
+            # 较新检查点已解除的旧发现不能因保全另一项新发现而从 prior 复活；本包明确重新提出的同 ID 仍会保留。
+            resolved_ids = {item["id"] for item in progress.get("resolved", [])}
+            previous = [*progress["findings"], *(f for p in prior for f in p.get("findings", []) if f["id"] not in resolved_ids)]
             retained = {item["id"]: item for item in [*previous, *answer["findings"]]}
             progress.update(findings=list(retained.values()), complete=False)
             save(progress_path, progress)
             publish_progress(directory, name, progress, snapshot)
 
+        def prepare_progress(answer):
+            """prepare_progress() 核对阶段台账及发现去向，组装完整的未完成检查点，不在此落盘。
+
+            调用前本包须通过原文等核验；这里合并目标结论，并保持本轮全部旧发现的交代要求。
+            调查与处置按本包替换，缺少可选调查字段时沿用旧记录，不自动累积历史 resolved。
+            反馈与正常返回复用这一组装过程，完成标志只由正常返回后的收口设置。
+            """
+            assessments = aggregate_assessments(progress, answer, snapshot)
+            previous = list(known_findings.values())
+            missing = ({item["id"] for item in previous} - {item["id"] for item in answer["findings"]}
+                       - {item["id"] for item in answer["resolved"]} - set(answer["unresolved_ids"]))
+            if missing:
+                # TODO:
+                # 缺项反馈仍只显示前 24 个 ID，须补清剩余数量，不能将这个预览称为完整缺项清单。
+                raise Incomplete("Explicitly retain or resolve these previous finding IDs with evidence: " +
+                                 json.dumps(sorted(missing)[:24], ensure_ascii=False))
+            # TODO:
+            # 部分成果与全量发现去向的交接尚未拆开，本包仍须按 account_for() 的全量约定交代旧 ID。
+            # 例如已保存 39 项而 partial 只提交 8 项，另 31 项没有在本包保留或解除，仍会拒收；不能自动视为已核实。
+            account_for(previous, answer)
+            current_work = work_signature({key: answer.get(key, progress.get(key))
+                                           for key in ("investigation", "findings", "resolved")})
+            # 比较本轮起点的目标集合，包含本次调用中已被接受的结论，避免最终回包重交同一内容时误判为停滞。
+            advanced = any(item["path"] not in completed for item in assessments) or current_work != previous_work
+            checkpoint = copy.deepcopy(progress)
+            checkpoint["assessments"] = assessments
+            checkpoint.update({key: answer[key] for key in
+                               ("findings", "resolved", "unresolved_ids", "summary", "current_category", "incomplete_reason")})
+            # 旧版合法回包可不含 investigation，缺省不表示要求清空已有调查。
+            if "investigation" in answer:
+                checkpoint["investigation"] = answer["investigation"]
+            checkpoint.update(round=round_number, stalled_rounds=0 if advanced else stalled_rounds + 1, complete=False)
+            return checkpoint, advanced
+
         def feedback(text):
+            """feedback() 把候选回包的核验结果转成同会话纠正请求，而非向另一位审核员转述。
+
+            返回 None 前已保存本次完整检查点，但 complete 仍为 False；调用尾部失败不撤销已写入的进度。
+            本包或台账不合格时只返回纠错提示，已保全发现仍留存，不提交未接受的目标结论和调查。
+            回包核验错误通过 correction_feedback() 生成文本，保存或发布失败则继续传播为任务故障。
+            """
+            nonlocal progress
             candidate = None
             try:
                 from model_common import _load_json
@@ -467,53 +742,44 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
                 candidate = _load_json(text)
                 errors = list(jsonschema.Draft202012Validator(stage_schema()).iter_errors(candidate))
                 if errors:
-                    details = ["/".join(str(part) for part in error.absolute_path) + ": " + error.message for error in errors]
+                    # 整包预检先于 validate_reply()；调查字段错误在这里就会被挡住，须复用相同诊断，不能只改最终核验。
+                    # 整包预检失败且有调查时复用局部诊断，外层字段错误也不能遮住调查总量超限；不重复读取源码。
+                    diagnostic = investigation_diagnostic(candidate["investigation"]) if isinstance(candidate, dict) and "investigation" in candidate else None
+                    remaining = [error for error in errors if not (error.absolute_path and error.absolute_path[0] == "investigation")] if diagnostic else errors
+                    details = [diagnostic] if diagnostic else []
+                    if remaining:
+                        # 外层的类型、枚举或未知键错误也可能含敏感文本，不能在混合错误或无调查错误时退回原始 error.message。
+                        details.append(schema_diagnostic(remaining, root=(), prefix="review reply schema:"))
                     return correction_feedback(candidate, details, request, sources)
                 answer = qualify_reply(validate_reply(candidate, request, snapshot, sources))
                 retain_findings(answer)
-                aggregate_assessments(progress, answer, snapshot)
-                previous = [*progress["findings"], *(f for p in prior for f in p.get("findings", []))]
-                missing = ({item["id"] for item in previous} - {item["id"] for item in answer["findings"]}
-                           - {item["id"] for item in answer["resolved"]} - set(answer["unresolved_ids"]))
-                if missing:
-                    raise Incomplete("Explicitly retain or resolve these previous finding IDs with evidence: " +
-                                     json.dumps(sorted(missing)[:24], ensure_ascii=False))
-                account_for(previous, answer)
-                candidate_work = work_signature({key: answer.get(key, progress.get(key))
-                                                 for key in ("investigation", "findings", "resolved")})
-                if (answer["status"] == "partial" and not any(item["path"] in remaining for item in answer["assessments"])
-                        and candidate_work == previous_work and not (directory / "pause.request").exists()):
+                checkpoint, advanced = prepare_progress(answer)
+                if answer["status"] == "partial" and not advanced and not (directory / "pause.request").exists():
                     return ("Continue investigating this SAME fixed version in this SAME session. Follow the returned "
                             "read cursors rather than restarting every target. A partial reply with no concluded target "
                             "must include a bounded investigation checkpoint: established facts with source references, "
                             "open questions and concrete next steps. Do not invent completion or change the rules.")
             except (ValueError, KeyError, TypeError, Incomplete) as error:
                 return correction_feedback(candidate, [str(error)], request, sources)
+            # 核验通过后才提交整份进度；写入失败向调用方传播，不能被上面的模型纠错分支误当成坏回包。
+            save(progress_path, checkpoint)
+            progress = checkpoint
+            # 先保存后发布，发布失败仍留下可恢复的检查点，但不会把本次调用报告为正常完成。
+            publish_progress(directory, name, progress, snapshot)
             return None
 
+        # 调用可能在反馈已接受回包后才失败，此时上面的完整检查点仍保留，阶段不会被提前标为完成。
         output = client.run(prompt, stage_schema(), round_dir, context=context, code_job=True,
                             reply_feedback=feedback)
+        # 最后一次回答可能未进入反馈回调，正常返回后仍须核对原文、台账与旧发现去向。
+        # 客户端也可能先在最终 JSON/schema 解码处失败；未返回正文时，本处不会执行，不能指望这里补全那类诊断。
         output = qualify_reply(validate_reply(output, request, snapshot, sources))
         retain_findings(output)
-        assessments = aggregate_assessments(progress, output, snapshot)
-        newly_concluded = {item["path"] for item in output["assessments"]} | completed
-        if output["status"] != "partial" and newly_concluded != set(snapshot.target_paths):
-            raise Incomplete("A finished stage must have a valid assessment for every selected target.")
-        previous_findings = [*progress["findings"], *(f for p in prior for f in p.get("findings", []))]
-        if previous_findings:
-            account_for(previous_findings, output)
-        progress["assessments"] = assessments
-        current_work = work_signature({key: output.get(key, progress.get(key))
-                                       for key in ("investigation", "findings", "resolved")})
-        progress.update({key: output[key] for key in ("findings", "resolved", "unresolved_ids", "summary", "current_category", "incomplete_reason")})
-        if "investigation" in output:
-            progress["investigation"] = output["investigation"]
-        # 只有完整目标结论、发现处置或保存的调查改变才算推进；分页取材本身不算审核完成。
-        advanced = any(item["path"] in remaining for item in output["assessments"]) or current_work != previous_work
-        progress["stalled_rounds"] = 0 if advanced else progress.get("stalled_rounds", 0) + 1
-        progress["round"] += 1
-        progress["complete"] = output["status"] != "partial"
-        save(progress_path, progress)
+        checkpoint, _ = prepare_progress(output)
+        # 只有调用正常返回且最终核验通过，才设置阶段完成；同一轮已在反馈中保存过也不重复增加计数。
+        checkpoint["complete"] = output["status"] != "partial"
+        save(progress_path, checkpoint)
+        progress = checkpoint
         publish_progress(directory, name, progress, snapshot)
         stage_status(directory, name, "complete" if progress["complete"] else "partial")
         if output["status"] == "partial" and (directory / "pause.request").exists():
@@ -525,7 +791,13 @@ def run_stage(directory, request, snapshot, name, role, prior, client):
 
 
 def publish_progress(directory, name, progress, snapshot):
-    """publish_progress() 同步可查询的部分结论，已解除项不会因后续阶段故障重新出现。"""
+    """publish_progress() 发布最近写入阶段的覆盖计数，并汇集各阶段尚未解除的发现供查看。
+
+    progress.stage 指定 concluded 所属阶段，required 是该阶段的目标数；这不是整轮累计覆盖。
+    并行首审会交替覆盖这个摘要，数字变小可能只是发布者换了，不表示另一路已保存进度被清空。
+    每路真实结论以 stages/<name>.json 为准，不能将多路计数相加后声称审完更多独立文件。
+    partial_findings 汇集现有发现并排除已有解除 ID，仍是待后续核验的预览，不是最终报告。
+    """
     with result_lock(directory):
         save(directory / "progress.json", {"stage": name, "concluded": len(progress["assessments"]),
                                             "required": len(snapshot.target_paths), "updated_at": time.time()})
@@ -545,13 +817,19 @@ def publish_progress(directory, name, progress, snapshot):
 
 
 def aggregate_assessments(progress, output, snapshot):
-    """aggregate_assessments() 按路径更新修订结论，最终台账必须与保留或解除的发现一致。"""
+    """aggregate_assessments() 按目标路径合并旧结论和本包修订，返回新列表而不落盘。
+
+    partial 可以只提交一部分目标；阶段收口时，合并结果必须覆盖全部目标且问题状态与保留发现一致。
+    本检查用于首审、交叉反证和汇总各自的台账，不能用首审完成替代后续阶段完成。
+    全部目标有结论不等于所有源码字节都须重新读取；语义完成依赖 Agent 的实际调查与证据。
+    """
     from review import Incomplete
     items = {item["path"]: item for item in progress["assessments"]}
     items.update({item["path"]: item for item in output["assessments"]})
     if output["status"] != "partial":
         if set(items) != set(snapshot.target_paths):
             raise Incomplete("A finished stage lacks selected target assessments.")
+        # 收口时逐目标扫描本包发现做一致性核对，最坏比较次数为目标数乘发现数；partial 这里只做按路径合并。
         for path, item in items.items():
             has_issue = any(f["path"] == path and in_scope(snapshot, f) for f in output["findings"])
             if (item["status"] == "issues") != has_issue:
@@ -560,7 +838,15 @@ def aggregate_assessments(progress, output, snapshot):
 
 
 def execute(directory, client_factory=create_model):
-    """execute() 独立首审、交叉反证和汇总分别保存，恢复时不重跑已经有效完成的阶段。"""
+    """execute() 作为 Python 协调器，依次推进独立首审、交叉反证与最终汇总。
+
+    一个任务只由持有 worker.lock 的执行器归并状态，首审在其内部并行运行且彼此不传判断。
+    全部首审完成后才将其记录交给交叉反证；反证完成后再把首审及反证记录交给汇总。
+    交叉反证自行读取冻结源码核实原发现，这里没有将其疑点自动派回原审核员的分支。
+    每个阶段独立保存进度，恢复会复用 complete 的阶段，而不是重跑已通过核验的首审。
+    阶段故障表示该审核尚未完成，不是一次业务代码违规判断，也不能冒充后台仍在推进。
+    所有必需阶段完成后才根据范围内发现形成结果，范围外发现另作 advisory，不扩大阻断集合。
+    """
     request = load(directory / "request.json")
     try:
         with task_lock(directory / "worker.lock", blocking=False):
@@ -577,6 +863,8 @@ def execute(directory, client_factory=create_model):
                         limitations=[{"path": path, "reason": entry.get("reason", "unsupported content")}
                                      for path, entry in entries.items()])
                 config = request["config"]
+                # 默认两路针对同一范围给出独立判断，增加路数会增加重复调查和等待全部完成的成本，不是把文件切成互斥分片。
+                # 2–8 是当前项目配置边界，不是平台并发保证；精确上限的选值依据没有在本调用点得到说明。
                 count = config.get("reviewers", 2)
                 if not isinstance(count, int) or isinstance(count, bool) or not 2 <= count <= 8:
                     raise ValueError("Independent reviewer count must be between 2 and 8.")
@@ -607,6 +895,8 @@ def execute(directory, client_factory=create_model):
                         except Exception as error:
                             failures[name] = type(error).__name__ + ": " + str(error)
                 # 故障与暂停都保留；真实故障优先报告，不按审核员编号遮住另一侧原因。
+                # failures 来自本次 future 的返回，不会因别的进程后来把磁盘阶段改成 complete 而自动撤销。
+                # 因此不能靠改状态文件让本轮跳过失败；新的正常 execute 才会重新依据已保存阶段接续。
                 if failures or pauses:
                     status = "interrupted" if failures else "paused"
                     summary = "; ".join(name + ": " + reason for name, reason in sorted({**pauses, **failures}.items()))
@@ -840,7 +1130,12 @@ def empty_directory(repo, state, *, as_json=False, inputs=None):
 
 
 def respond(repo, state, text):
-    """respond() 保存对本工作树最新发现的原话；异步结果以实际结果为准，不用旧指针状态否决回应。"""
+    """respond() 保存对本工作树最新已完成 issues 结果的原话及所回应类别，不直接解除发现。
+
+    本入口不接受仍在运行或未完成的任务，只向 responses.json 追加记录，不调用审核 Agent。
+    start() 在下一次新建审核请求时读取回应；已经冻结的 request.responses 不会被 resume 动态刷新。
+    终态任务也不会因保存回应而重启，故保存原话不等于已在原任务上重新核验或已获通过。
+    """
     directory = select_task(repo, state)
     request, result = load(directory / "request.json"), load(directory / "result.json")
     if result["status"] != "issues":

@@ -282,7 +282,18 @@ def validate(output, snapshot, expected, files, rules, *, candidate_files=None, 
 
 
 def account_for(previous, output):
-    """account_for() 保留每项旧发现的去向，避免汇总只展示一类时悄悄丢掉其他问题。"""
+    """account_for() 核对本次回包是否交代所有旧发现的去向，避免汇总时悄悄丢掉问题。
+
+    previous 提供旧 ID 集合，output 必须将各项放入保留发现、带理由的解除记录或未解决声明中。
+    同一项不能既保留又解除，未解决 ID 也不能凭空出现；未解决项还须在本包 findings 中保留证据。
+    因此只有 pending ID 而没有完整发现，仍不能充当合格的延期记录。
+    本函数只比较 ID 集合；前面的 validate() 检查解除记录字段和非空理由，以及发现引文与原文是否匹配。
+    这些机械检查不证明解除理由在语义上成立，也不能把集合一致当成证据成立。
+
+    本函数没有 partial 分支，不读取磁盘补齐未交代项，也不判断任何一项是否已经得到独立语义核实。
+    它检验的是本包记录完整性；把它用于部分调查时，调用方仍须满足全量交接约定。
+    该边界不同于“所有旧问题本轮必须核查完”，也不同于“只更新本轮变化便自动沿用其余台账”。
+    """
     before = {item["id"] for item in previous}
     after = {item["id"] for item in output["findings"]}
     resolved = {item["id"] for item in output["resolved"]}
@@ -295,8 +306,9 @@ def account_for(previous, output):
 
 
 def make_prompt(role, packet, instruction, prior=None, texts=None):
-    """make_prompt() 按角色声明实际交付的资料，仅在反证阶段追加其他审核者结论。
+    """make_prompt() 按角色声明实际交付的资料，并按调用方传入的 prior 追加前序阶段记录。
 
+    反证读取首审意见，汇总也读取首审与反证意见；并非只有反证阶段才能收到 prior。
     代码阶段只使用正式规则与冻结事实，不以材料质量或固定案例验收作为开始条件。
     """
     texts = texts or {"workflow.md": (ENGINE / "workflow.md").read_text(),
@@ -931,7 +943,9 @@ def check_fixtures(model, directory, snapshot, adopted, candidates, responses, t
 def run_lock(state):
     """run_lock() 串行使用此锁的代码审核、维护及回应；独立材料检查不使用本锁。
 
-    中断留下锁供明确核对，不自动抢占。
+    正常返回、普通异常以及能够执行 finally 的中断都会删除 running.lock。
+    未能执行清理的进程退出仍可能留下文件，发现已有锁时不自动抢占，需核对实际运行者。
+    这是前台操作使用的文件标记锁，与后台任务由内核释放的 worker.lock 不同。
     """
     lock = state / "running.lock"
     try:
@@ -1295,7 +1309,14 @@ def empty_directory_review(repo, state, inputs):
 
 
 def main():
-    """main() 分开处理代码审核、工作树材料维护及各自回应，不相互覆盖最新结果。"""
+    """main() 按命令和 Agent 类型路由审核、材料维护与回应，保留新旧执行链的边界。
+
+    材料质量与案例回归先走各自分支，不成为普通代码审核的前置步骤。
+    Pi/Codex 的普通 review 和转换后的 hook 进入 review_tasks.start()，状态、暂停和续审进入 command()。
+    配置为 custom 且未显式切换 Agent 的 review 保留下方 review() 的旧封闭协议，不获得原生任务的范围与续审能力。
+    因此本文件的旧 run_stage() 不是 Pi/Codex 日常任务里每个阶段都会执行的前置包装。
+    respond 在存在当前工作树任务指针时使用任务回应入口，否则保留旧回应路径；保存回应不自动表示重新审核。
+    """
     parser = argparse.ArgumentParser(description=tr('Code review, material-quality checks, and engine maintenance'))
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("review", "hook", "respond", "check-rules", "check-rules-quality", "check-fixtures-quality",
@@ -1313,10 +1334,13 @@ def main():
             child.add_argument("--no-follow-context", action="store_true")
             child.add_argument("--merge-target")
             child.add_argument("--agent", choices=["pi", "codex"])
+            # 普通交互只在前台短等结果，时间到后由任务状态说明后台是否继续；默认等待值不是模型或整轮审核截止。
+            # 30 秒是当前交互默认值，精确取值并无本地测算依据可证明；调大增加前台占用，不延长或缩短后台模型调用。
             child.add_argument("--wait", type=float, default=30)
             child.add_argument("--json", action="store_true")
         elif command in {"status", "resume", "pause", "_work"}:
             child.add_argument("--task")
+            # 共用参数表不表示都启动等待；command() 只有 resume 调用 launch() 使用此值，status/pause 查询或发出暂停请求。
             child.add_argument("--wait", type=float, default=30)
             child.add_argument("--json", action="store_true")
         elif command == "hook":
@@ -1395,6 +1419,8 @@ def main():
                         installed.get("basis_selections", installed.get("basis", [])))):
             return 0
         args.command = "review"
+        # 提交入口给同一暂存版本更长的前台等待窗口；等待用尽仍未取得 clear 时，下方 direct_hook 分支不会将 running 当通过。
+        # 600 秒仍只是此次命令的等待预算，后台生命周期与人的显式单次跳过由各自执行接点负责。
         for name, value in {"target": "index", "baseline": None, "scope": "changes", "include": [],
                             "exclude": [], "line_range": [], "no_follow_context": False,
                             "merge_target": None, "agent": None, "wait": 600, "json": False}.items():

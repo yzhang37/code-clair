@@ -147,8 +147,12 @@ class ModelClient:
         没有 context 的材料检查保持封闭输入；旧代码入口仍投影已冻结的文本。
         code_job 复用持久 Git 视图，Pi/Codex 均按需自主读取，避免逐阶段复制整仓。
         独立会话及自动项目指令的隔离保持；启动配置不改变正式规则、GOLD 或完成标准。
-        旧入口最多一次同会话反馈；代码任务最多三次格式或原文纠正，保留全部回包且不重启审核。
+        reply_feedback 是调用方的 Python 校验回调，返回的纠错文本交回本次 Agent，而非另请主管 AI 转述或询问其它审核员。
+        旧入口最多一次同会话反馈；代码任务最多三次回包核验或调查交接纠正，保留全部回包且不重启审核。
+        这个上限只管一次 run() 内的纠正，不是整个任务可提交 partial 的次数；合法部分成果由外层阶段循环决定是否继续。
         封闭材料阶段的反馈只允许重交结果，不授予上下文工具或额外资料访问。
+        本层返回的 final 是本次调用的最后回答，不代表逐目标结论已保存、阶段已完成或整轮审核通过。
+        调用方仍须核验该回答，并负责历史台账合并、检查点提交和后续阶段调度。
         """
         config = self.config
         if type(code_job) is not bool or (code_job and context is None):
@@ -168,6 +172,7 @@ class ModelClient:
             if session_dir.is_symlink() or session_dir.resolve().is_relative_to(snapshot_root):
                 raise ModelFailure("Code-job session state must be outside the frozen source view")
             if config.get("agent") != "codex":
+                # 当前跨调用的原生会话恢复仅接入 Codex；Pi 仍可接收任务保存的结构化进度，但此处不保留其原生对话历史。
                 session_dir = None
         from acp_model import AcpModel
 
@@ -246,6 +251,8 @@ class ModelClient:
                 # Pi 适配器声明的启动通知独立分类，避免闭合材料回合把它串入答案；其他文字仍须严格核验。
                 # 前台等待由任务进程负责；固定版本的后台调用不继承旧材料的整阶段硬截止。
                 timeout = None if code_job else config.get("timeout", 300)
+                # 有限纠正预算避免同一坏回包无限重交；代码任务的 3 次和旧入口的 1 次是当前项目取值，不能宣称为模型最优次数。
+                # 该预算与任务的 partial 调查轮次分开，不能拿“本次纠正次数用完”冒充源码已审完或代码不合格。
                 return AcpModel(config["agent_command"], config.get("model"), timeout,
                                 environment=environment, cwd=view, mcp_servers=servers,
                                 allow_tools=view is not None, instructions=instructions,

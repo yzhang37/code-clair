@@ -305,6 +305,80 @@ r=json.loads((p/'result.json').read_text()); r['status']='clear'
         self.assertIn("rules.md:1", text)
         self.assertIn('"Avoid invalid values."', text)
 
+    def test_feedback_category_preview_only_offers_complete_retained_identifiers(self):
+        """test_feedback_category_preview_only_offers_complete_retained_identifiers() 核对混合、全超长及超出条数预算的类别提示，不让显示裁剪制造新标识。"""
+        for categories in (["logic", "category-" + "x" * 161], ["x" * 170],
+                           [f"category-{index}" for index in range(40)], ["  logic  ", ""]):
+            with self.subTest(categories=len(categories), longest=max(map(len, categories))):
+                candidate = {"findings": [{**self.issue(), "id": str(index), "category": value}
+                                          for index, value in enumerate(categories)]}
+                before = copy.deepcopy(candidate)
+                text = tasks.correction_feedback(candidate, ["current_category does not match"],
+                                                self.request, tasks.LazySources(self.snapshot))
+                shown = []
+                for line in text.splitlines():
+                    if line.startswith(("Retained category identifiers", "current_category must exactly equal one retained category identifier:")):
+                        shown.extend(json.loads(line.split(": ", 1)[1]))
+                retained = {value for value in categories if value.strip()}
+                for value in shown:
+                    self.assertIn(value, retained)
+                self.assertLessEqual(len(shown), 32)
+                if len(shown) < len(retained):
+                    self.assertIn("omitted", text)
+                    self.assertIn("full category", text)
+                self.assertEqual(candidate, before)
+
+    def test_feedback_preview_budget_does_not_reject_a_valid_long_category(self):
+        """test_feedback_preview_budget_does_not_reject_a_valid_long_category() 保持类别核验与显示预算分离，完整长标识仍是有效回包的一部分。"""
+        issue = self.issue()
+        issue["category"] = "category-" + "x" * 161
+        prompt = tasks.make_prompt(self.request, self.snapshot, "reviewer", self.snapshot.target_paths, [], {})
+        answer = FakeReviewer(issue=issue).run(prompt, None, None)
+        answer["current_category"] = issue["category"]
+        result = tasks.validate_reply(answer, self.request, self.snapshot, tasks.LazySources(self.snapshot))
+        self.assertEqual(result["current_category"], issue["category"])
+        text = tasks.correction_feedback(answer, ["A field needs correction"], self.request,
+                                         tasks.LazySources(self.snapshot))
+        self.assertIn("omitted", text)
+        self.assertEqual(answer["findings"][0]["category"], issue["category"])
+
+    def test_feedback_marks_truncated_code_and_rule_excerpts_at_the_display_boundary(self):
+        """test_feedback_marks_truncated_code_and_rule_excerpts_at_the_display_boundary() 用真实冻结长行核对两类摘录的截断标记，不将展示片段当成整行。"""
+        for length in (1600, 1601):
+            with self.subTest(length=length):
+                code_line, rule_line = "x" * length, "r" * length
+                (self.repo / "a.py").write_text(code_line + "\n")
+                snapshot = freeze_snapshot(self.repo, self.root / f"excerpt-state-{length}", includes=["a.py"])
+                request = {**self.request, "rules": {"rules.md": {"text": rule_line}}}
+                issue = {**self.issue(), "code_quote": "Wrong code quotation", "rule_quote": "Wrong rule quotation"}
+                candidate = {"findings": [issue]}
+                before = copy.deepcopy((candidate, request))
+                text = tasks.correction_feedback(candidate, ["Quotation differs from frozen text"], request,
+                                                tasks.LazySources(snapshot))
+                self.assertIn("a.py:1", text)
+                self.assertIn("rules.md:1", text)
+                self.assertIn(json.dumps(code_line[:1600]), text)
+                self.assertIn(json.dumps(rule_line[:1600]), text)
+                self.assertEqual(text.count("excerpt truncated"), 2 if length > 1600 else 0)
+                if length > 1600:
+                    self.assertIn("re-read the full frozen line", text)
+                self.assertEqual((candidate, request), before)
+
+    def test_feedback_preserves_primary_errors_without_inventing_source_for_invalid_locations(self):
+        """test_feedback_preserves_primary_errors_without_inventing_source_for_invalid_locations() 坏结构或无效位置只保留已有错误，不猜另一行原文填补提示。"""
+        invalid_issues = [None, {}, {**self.issue(), "line": True}, {**self.issue(), "line": "1"},
+                          {**self.issue(), "path": "missing.py"}, {**self.issue(), "line": 0},
+                          {**self.issue(), "line": 2}, {**self.issue(), "code_quote": None, "rule_quote": None}]
+        candidates = [None, [], {}, {"findings": None}, {"findings": invalid_issues}]
+        for candidate in candidates:
+            with self.subTest(candidate_type=type(candidate).__name__):
+                before = copy.deepcopy(candidate)
+                text = tasks.correction_feedback(candidate, ["findings/0: invalid source location"],
+                                                self.request, tasks.LazySources(self.snapshot))
+                self.assertIn("findings/0: invalid source location", text)
+                self.assertNotIn("use an exact substring of the original", text)
+                self.assertEqual(candidate, before)
+
     def test_mixed_binary_cannot_be_mislabeled_as_text_clear(self):
         (self.repo / "image.bmp").write_bytes(b"BM\0binary")
         snapshot = freeze_snapshot(self.repo, self.state)
