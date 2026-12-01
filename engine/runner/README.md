@@ -145,7 +145,7 @@ MCP 入口是 tools，不是 resources，资源列表为空不能说明工具不
 
 ### 本批更新与累计发现
 
-[D01：分批交付、累计台账、重复与冲突](https://bluorion.atlassian.net/wiki/spaces/Engineerin/pages/1187840575) 已在本轮源树实现。38 项专项在英文界面下通过；完整离线检查通过审核器 795 项、安装/发布 103 项，共 898 项。全套启动后继续修订的 workflow 和角色提示，另经实际提示装配检查核对。这些验证使用确定性替身，不证明真实模型的语义可靠性；本轮未调用真实模型审核、未发行、未更新现有宿主，也未热换已有任务绑定的引擎。
+[D01：分批交付、累计台账、重复与冲突](https://bluorion.atlassian.net/wiki/spaces/Engineerin/pages/1187840575) 已随 Clarity **1.1.5.1006** 发布。38 项专项在英文界面下通过；完整离线检查通过审核器 795 项、安装/发布 103 项，共 898 项。全套启动后继续修订的 workflow 和角色提示，另经实际提示装配检查核对。这些验证使用确定性替身，不证明真实模型的语义可靠性；这些实现验证没有调用真实模型审核；安装更新为后续任务提供新引擎，已有任务仍使用原先绑定的冻结引擎。
 
 日常代码任务的回包保留 `findings`、`resolved`、`unresolved_ids`、`assessments` 和可选 `investigation`，只交本批更新。省略的旧发现、解除和调查沿用已接受状态，不要求重抄旧台账；必需字段仍按 schema 提供，完整 JSON 对象不等于完整交付历史。新增可选 `finding_decisions` 列表，每项为 `{id,status,reason}`，`status` 只接受 `confirmed`、`dismissed` 或 `pending`。调查中显式声明 pending，可保存进度但不计完成；新 confirmed/pending 项先交本包经原文核验的 finding，旧项可沿用同固定版本已保存证据；解除须有理由。没有该字段的旧回包仍可读取：本包 finding 默认 confirmed，resolved 默认 dismissed；仅声明有已保存证据的旧 unresolved ID 可以保持 pending。旧式同包 finding 加 unresolved 声明仍表示已确认、等待人解释的保留问题，继续使用 `issues` 语义。
 
