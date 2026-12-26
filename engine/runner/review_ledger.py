@@ -132,6 +132,8 @@ def _actions(reply, entries):
             raise ValueError("A new finding ID needs current finding evidence before disposition.")
         if status in {"confirmed", "pending"} and finding is None and not entries.get(finding_id, {}).get("finding"):
             raise ValueError("Finding ledger cannot reuse missing finding evidence.")
+        # unresolved 在此是列表，两次查找分别核对 dismissed 声明的一致性及 confirmed 是否等待解释。
+        # 每个不同 ID 执行两次列表成员查找；K 个 ID、U 项声明时，最坏合计 O(K*U) 次 ID 比较。
         if finding_id in unresolved and status == "dismissed":
             raise ValueError("A dismissed finding cannot also be declared unresolved.")
         actions[finding_id] = {"status": status, "reason": reason, "finding": finding,
@@ -237,12 +239,28 @@ def merge_reply(ledger, reply, *, message_id, raw_text, source):
 
     同 message_id 重放不重复保存；不同真实回答即使同文仍保留完整消息，同结论只计一次完成。
     同单元有效反向结论冻结该项，后续 pending 或任一结论只能追加相关记录，不能解冻。
-    先构造独立副本再提交所有动作，调用方落盘成功后才可确认收到；本函数不做 I/O。
-    复制成本随完整台账及消息正文增长，逐动作处理另与本批涉及的 ID 数成正比。
+    先构造独立副本再提交所有动作，调用方落盘成功后才可确认收到；本函数不做 I/O，也不调用模型。
+    复制成本随完整台账及消息正文增长，逐动作处理另随本批涉及的 ID 数增长；_actions() 还要在 unresolved_ids 列表里逐个查找，最坏随两者的乘积增长。
+
+    回包结构、冻结源码和正式规则引文由调用方先核验；这里只处理消息身份、稳定发现身份及状态变化，不据此判断整轮审核已经完成。
+    本包没有提到的旧记录沿用原状态。
+    同一 message_id 再次交付时，回包、原文和来源必须与已保存记录一致，否则报错；完全相同时返回 replayed=True，但旧台账核验和复制仍会执行。
+    已有有效结论后再收到 pending，也不能把该项退回待核。
+    同一发现 ID 已接受的源码路径、源码行号、规则路径和规则行号保持不变；换位置的回包会被拒绝，不能把原有问题移动到范围外来改变阻断归属。
+    change 里各字段记什么，写在它初始化的地方；同一 ID 可以进入多份清单，不能把清单长度相加作为完成数量。
+    设旧台账规模为 L，本批回包、原文和来源规模为 B，本批涉及 K 个不同 ID，unresolved_ids 有 U 项：按字典／集合平均访问成本、单次 ID 比较视为常数，新交付的时间上界为 O(L + B + K*U + K log(K+1))，其中 K log(K+1) 是清单排序；额外空间上界为 O(L + B + K)。ID 很长时还须计入字符串比较成本，调用方落盘的成本不在内。
     """
     if not isinstance(reply, dict) or not isinstance(message_id, str) or not message_id or not isinstance(raw_text, str):
         raise ValueError("Finding ledger merge requires a reply, message identity and original text.")
     next_ledger = _restore(ledger, ledger.get("binding"))
+    # 五份 ID 清单可以重叠：例如一条发现本批刚变成冲突，会同时进入 changed_ids、new_conflict_ids 和 conflict_ids。
+    # advanced：本批新增了条目，或有条目状态改变，才为 True；保存补充消息不一定算推进，也不表示本阶段或整轮审核通过。
+    # duplicate_ids：已有有效结论，本批又交付相同结论的 ID，例如已经 confirmed 又报 confirmed，或已经 dismissed 又报 dismissed。
+    # conflict_ids：本批提到、处理后处于 conflict 的 ID，包括新形成的和再次提到的原冻结项；没提到的旧冲突不列入。
+    # changed_ids：本批新增的条目（包括新增的 pending），以及状态变了的已有条目；只改理由或补充消息不算。
+    # new_conflict_ids：本批首次因有效相反结论而进入 conflict 的 ID，例如原来 confirmed、本批 dismissed，反过来也一样。
+    # frozen_ids：处理前已经冻结、本批又被提到的 ID；保留这次交付，但保持冻结，不重新裁决，也不算新形成的冲突。
+    # replayed：同一消息身份及内容已经保存过，这时五份清单都是空的。
     change = {"advanced": False, "duplicate_ids": [], "conflict_ids": [], "changed_ids": [],
               "new_conflict_ids": [], "frozen_ids": [], "replayed": False}
     previous_message = next_ledger["messages"].get(message_id)
@@ -290,6 +308,9 @@ def merge_reply(ledger, reply, *, message_id, raw_text, source):
             change["changed_ids"].append(finding_id)
         if entry["status"] == "conflict":
             change["conflict_ids"].append(finding_id)
+    # 状态归并已经完成；这里统一按 ID 排列本批变化清单，便于稳定展示和对照。
+    # 排序不会改变发现的状态，也不会把重复或冻结记录算成新的完成项。
+    # 五类清单的数量固定，但各清单的长度随本批 ID 数增长，因此仍有排序成本。
     for field in ("duplicate_ids", "conflict_ids", "changed_ids", "new_conflict_ids", "frozen_ids"):
         change[field].sort()
     change["advanced"] = bool(change["changed_ids"])

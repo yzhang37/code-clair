@@ -16,6 +16,7 @@ import time
 from install import InstallError, engine_digest, engine_sources, review_location
 from material_check import check_materials
 from rules_check import CASES, RULES, CheckIncomplete, check_rules, digest, read_inputs
+from agent_choice import use_agent
 from model import ADAPTER_FILES, agent_settings, model_config
 
 
@@ -51,7 +52,7 @@ def target_identity(repo):
     return {"worktree_root": values[0], "git_common_dir": values[1]}
 
 
-def freeze_inputs(repo, config_path):
+def freeze_inputs(repo, config_path, agent):
     """freeze_inputs() 绑定目标、全部正文及路径、源引擎和配置原字节，用于组合前后的共同核对。
 
     子检查仍各自判断并保存证据；共同摘要只验证组合期间的输入关系，不替代其语义检查。
@@ -69,7 +70,7 @@ def freeze_inputs(repo, config_path):
             "engine_digest": engine_digest(engine),
             "engine_files": {name: hashlib.sha256(content).hexdigest() for name, content in engine.items()},
             "config_path": str(config_path.resolve()),
-            "model_config": model_config(agent_settings(config)),
+            "model_config": model_config(agent_settings(use_agent(config, agent))),
             "config_sha256": hashlib.sha256(config_bytes).hexdigest() if config_bytes is not None else None}
 
 
@@ -125,7 +126,7 @@ def render(directory, report):
     print("\n".join(lines), flush=True)
 
 
-def maintain(repo, config_path, state):
+def maintain(repo, config_path, state, agent):
     """maintain() 依次收齐两项质量检查与固定案例回归，再核对共同输入是否保持一致。
 
     各阶段使用本次专属的子状态目录，避免共同 Git 目录的其他工作树覆盖最新指针。
@@ -139,7 +140,7 @@ def maintain(repo, config_path, state):
               "summary": tr('Material maintenance has not completed.'), "input_errors": [], "interrupted": False}
     frozen = None
     try:
-        frozen = freeze_inputs(repo, config_path)
+        frozen = freeze_inputs(repo, config_path, agent)
         report["snapshot_id"] = hashlib.sha256(json.dumps(frozen, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     except (MaintenanceIncomplete, CheckIncomplete, InstallError, OSError, UnicodeError, ValueError, TypeError) as error:
         report["input_errors"].append(tr('Shared inputs could not be frozen: ') + str(error))
@@ -147,9 +148,9 @@ def maintain(repo, config_path, state):
                                     "frozen": frozen, "input_errors": list(report["input_errors"])})
     save(directory / "result.json", report)
     checks = directory / "checks"
-    calls = [(lambda: check_materials(repo, config_path, checks, "fixtures"), "latest-quality-fixtures.json"),
-             (lambda: check_materials(repo, config_path, checks, "rules"), "latest-quality-rules.json"),
-             (lambda: check_rules(repo, config_path, checks), "latest-rules-check.json")]
+    calls = [(lambda: check_materials(repo, config_path, checks, "fixtures", agent), "latest-quality-fixtures.json"),
+             (lambda: check_materials(repo, config_path, checks, "rules", agent), "latest-quality-rules.json"),
+             (lambda: check_rules(repo, config_path, checks, agent), "latest-rules-check.json")]
     for stage, (call, pointer_name) in zip(report["stages"], calls):
         stage["status"] = "running"
         save(directory / "result.json", report)
@@ -186,7 +187,7 @@ def maintain(repo, config_path, state):
             stage.update(status="incomplete", error=str(error))
         save(directory / "result.json", report)
     try:
-        if frozen is None or freeze_inputs(repo, config_path) != frozen:
+        if frozen is None or freeze_inputs(repo, config_path, agent) != frozen:
             raise MaintenanceIncomplete(tr('Target, material paths, contents, source engine, or configuration changed during maintenance; the results cannot be combined as one passing run'))
     except (MaintenanceIncomplete, CheckIncomplete, InstallError, OSError, UnicodeError, ValueError, TypeError) as error:
         report["input_errors"].append(str(error))

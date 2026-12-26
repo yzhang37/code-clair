@@ -14,7 +14,7 @@ import re
 
 
 REVIEW_TARGETS = (
-    "review", "review-staged", "review-install", "review-rules",
+    "review", "review-staged", "review-agent", "review-install", "review-rules",
     "review-rules-quality", "review-fixtures-quality", "review-engine",
     "review-respond", "review-engine-respond",
     "review-status", "review-resume", "review-pause",
@@ -31,13 +31,15 @@ def rendered_sidecar_makefile() -> bytes:
 
     路径固定为宿主中的 .clarity，不把原厂源目录绑定到其他项目。
     回应与审核选项先由 Make 按字面读取，再通过环境变量交给 Python，避免执行其中的路径或原话。
+    本层生成的命令不改写 PATH，也不定位或保存外部 Agent 的安装位置，普通审核与续作继承 Make 调用环境。
+    review-install 进入 commit-msg 时也保留调用环境，Python 可用性由该入口的前置检查负责。
     """
-    return """.PHONY: review review-staged review-install review-rules review-rules-quality review-fixtures-quality review-engine review-respond review-engine-respond review-status review-resume review-pause
+    return """.PHONY: review review-staged review-agent review-install review-rules review-rules-quality review-fixtures-quality review-engine review-respond review-engine-respond review-status review-resume review-pause
 
 # 日常代码审核只应用正式 rules，材料维护不是前置条件。
 # REVIEW_ARGS 是按 shell 引号分词的选项文本，由 Python 读取；Make 和 shell 不执行其正文。
 unexport REVIEW_ARGS
-review review-staged review-status review-resume review-pause: export CLARITY_REVIEW_ARGS := $(value REVIEW_ARGS)
+review review-staged review-status review-resume review-pause review-rules review-rules-quality review-fixtures-quality review-engine: export CLARITY_REVIEW_ARGS := $(value REVIEW_ARGS)
 
 review:
 	@python3 .clarity/engine/runner/review.py review --target working
@@ -53,6 +55,10 @@ review-resume:
 
 review-pause:
 	@python3 .clarity/engine/runner/review.py pause
+
+# 重新选用哪家 AI 来审，记成这个项目的设置。
+review-agent:
+	@python3 .clarity/engine/runner/review.py choose-agent
 
 # 规则维护分别核对固定答案与编写质量，不产生代码审核结论。
 review-rules:

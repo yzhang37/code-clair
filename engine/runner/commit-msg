@@ -3,9 +3,8 @@
 # commit-msg 在固定暂存版本上启动审核；前台停止等待不代表审核完成。
 # 明确的 Review-Bypass 说明可跳过任意结果，全部已知问题和未完成状态写回本次提交说明。
 set -u
-# SourceTree 的 PATH 可能不含终端中的 Python，优先使用本机已有的常见安装位置。
-PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin}"
-export PATH
+# hook 保留调用者的 PATH，使 Python、Agent 和适配器都遵守同一环境的程序选择。
+# Python 不可用时由下方前置检查报告，不能为了找到 Python 而改选用户通过环境管理器选择的 Pi。
 repo=$(git rev-parse --show-toplevel) || exit 2
 cd "$repo" || exit 2
 state=$(git rev-parse --git-common-dir)/clarity
@@ -80,6 +79,30 @@ PY
     exit 0
 fi
 
+# 正常提交在首次 Python 配置解析及任何 ui 调用之前核对失效目标，避免残留 hook 因 Clarity 程序已丢失而卡住提交。
+# 检查和失效提示均由 Shell 执行，不依赖可能已丢失的 Python、i18n.py 或 review.py。
+# 核对选定 state 下的实际运行副本为可读普通文件，并核对 PATH 选出的 python3 为可执行普通文件。
+# Python 脚本不要求可执行位；不能把当前项目的 sidecar 标记文件存在，误当作实际运行副本一定可用。
+# 实际目标缺失、不可读或找不到可执行 Python 时，Shell 输出失效对象及“本次未审核、允许提交”，然后返回 0。
+# 此处返回 0 只允许 Git 继续本次提交，不能生成或宣称 clear、审核完成或已覆盖目标。
+# 只结束这次 hook 执行，不自删 hook、不改 Git 配置，也不自动下载、重装或修复；下次提交仍会进入同一检查。
+# 保留现有 sidecar 绑定的删除停用语义和显式外置 Git 资料安装，不能仅因当前目录没有 .clarity 就一律跳过审核。
+# 前置检查通过后才读取保留配置并核对 sidecar 绑定；文件检查不保证之后仍能启动，检查后删除或加载故障仍交给原失败路径。
+# 实际程序进入正常调用后，审核问题、未完成状态及其他运行故障仍走原结果处理和人的 Review-Bypass，不以任意非零退出触发此放行。
+# 保护仅适用于 Git 已经能启动本 Shell hook 的情形，不承诺 hook 自身的 Shell 解释器丢失时仍能执行内部检查。
+# 失效入口须从真实安装并启用 hook 后用普通 git commit 验收，核对提示、提交结果及未启动审核；不能以直接调用原仓库 review.py 代替。
+# sidecar 删除、可用程序返回问题及单次 bypass、外置资料安装和外来 hook 的既有边界另行保留。
+reviewer_program="$state/engine/runner/review.py"
+if [ ! -f "$reviewer_program" ] || [ ! -r "$reviewer_program" ]; then
+    printf '%s\n' 'Clarity review program is missing or unreadable; this commit was not reviewed. Commit allowed.' >&2
+    exit 0
+fi
+clarity_python=$(command -v python3 2>/dev/null) || clarity_python=''
+if [ ! -f "$clarity_python" ] || [ ! -x "$clarity_python" ]; then
+    printf '%s\n' 'Clarity Python interpreter is unavailable; this commit was not reviewed. Commit allowed.' >&2
+    exit 0
+fi
+
 # 用户移除 sidecar 程序后，Git 控制目录中的旧运行快照不再继续接管提交。
 project="$repo"
 if [ -f "$state/config.json" ]; then
@@ -102,7 +125,10 @@ PY
     ) || exit 2
 fi
 if [ -n "$project" ]; then
-    [ -f "$project/.clarity/engine/runner/review.py" ] || exit 0
+    if [ ! -f "$project/.clarity/engine/runner/review.py" ]; then
+        printf '%s\n' 'Clarity sidecar program was removed; this commit was not reviewed. Commit allowed.' >&2
+        exit 0
+    fi
 fi
 
 message=${1:?Git did not provide the commit-message file}
@@ -115,10 +141,12 @@ awk '/------------------------ >8 ------------------------/ {exit}
      !skip {print}' "$message" > "$temporary/body" || exit 2
 reason=$(sed -n 's/^Review-Bypass:[[:space:]]*//p' "$temporary/body" | sed '/^[[:space:]]*$/d' | head -n 1)
 
-ui 'Clarity: reviewing the staged snapshot; unfinished work remains available to continue.' >&2
+# 取得结果前只说明本次检查范围，不预先承诺有可续作的工作；无内容结果收到后再按真实原因提示。
+ui 'Clarity: checking the staged snapshot and selected review scope.' >&2
 # Make 的显式范围选项不属于本次 Git 提交；这里始终核对固定的暂存变更。
 unset CLARITY_REVIEW_ARGS
-python3 "$state/engine/runner/review.py" review --target index --scope changes --wait 600 --repo "$repo" --config "$state/config.json" > "$temporary/output" 2>&1
+# 调用与前置检查相同的运行副本；启动后的实际失败仍由下方结果处理，不一概当作失效入口放行。
+python3 "$reviewer_program" review --target index --scope changes --wait 600 --repo "$repo" --config "$state/config.json" > "$temporary/output" 2>&1
 status=$?
 cat "$temporary/output"
 review_status=$(sed -n 's/^CLARITY_STATUS=//p' "$temporary/output" | tail -n 1)
@@ -135,12 +163,24 @@ fi
 if [ "$status" -eq 0 ]; then
     status=2
 fi
+# stalled 在本 hook 按未完成提示和提交说明回写，保留每路暂缓原因、完成/剩余进度及诊断材料的受控引用。
+# 它可续作但不是 clear，不得按后台启动成功或已保存部分结果当作通过。
+# 原规则判断、独立审核链及 Review-Bypass 的人的明确提交决定保持，暂缓也不能掩盖并存的真实故障、暂停或冻结冲突。
+
+# 新 empty_scope 及历史无内容 not_run 单列提示，不混入 running/paused/interrupted 的继续提示。
+# 该结果没有可继续或可暂停的审查工作，也不是审核完成/通过；只拆分结果解释，不自行改变 clear 放行条件、退出码或人的 Review-Bypass 决定。
 case "$review_status" in
     needs_attention)
         # 冻结冲突是正常停止后的结论缺口；提示查看已保存材料，不误导人为程序崩溃或恢复即可自动通过。
         ui 'Review stopped with frozen conflicting conclusions; inspect the saved report. This is not a pass.' >&2
         ;;
-    running|paused|interrupted|not_run)
+    empty_scope|not_run)
+        ui 'The selected scope has no reviewable content; inspect the saved report for the reason and content limitations. No code-review approval was issued.' >&2
+        ;;
+    stalled)
+        ui 'Review temporarily stopped without new saved progress; inspect the per-reviewer diagnostics and continue the same saved task. This is not a pass.' >&2
+        ;;
+    running|paused|interrupted)
         ui 'Review is not complete; its saved task can be inspected or continued. This is not a pass.' >&2
         ;;
 esac
@@ -172,13 +212,35 @@ except ModuleNotFoundError:
 with open(sys.argv[1], encoding="utf-8") as source:
     result = json.load(source)
 print(tr("Review status: {v0}", v0=result["status"]))
+# 无内容结果和历史 not_run 保留原摘要、原因和内容限制；不能落入 Review incomplete 或暗示审核已完成/可续作。
+# 此处不限制提交说明长度；人的单次授权和已知发现的完整写回继续沿用既有路径。
+# 未完成结果在此共同写回各路状态与诊断引用；台账只含已接收材料，不能充当全部拒收原答/反馈的完整诊断。
 if result["status"] == "needs_attention":
     # 冲突双方原始交付可能很长；这里只记录真实缺口和本次完整台账位置，不用最后一份 finding 代替全部依据。
     print(tr("Review needs attention: {v0}", v0=result.get("incomplete_reason") or result.get("summary", "")))
     print(tr("Frozen conflicts remain unresolved; retained findings may include unverified conclusions."))
     print(tr("Full review and conflict records: {v0}", v0=str(Path(sys.argv[1]).resolve())))
-elif result["status"] in {"incomplete", "running", "paused", "interrupted", "not_run"}:
+elif result["status"] in {"empty_scope", "not_run"}:
+    print(tr("No code review was performed; no code-review approval was issued."))
+    print(tr("No review performed: {v0}", v0=result.get("summary") or result.get("incomplete_reason", "")))
+    if result.get("incomplete_reason") and result["incomplete_reason"] != result.get("summary"):
+        print(tr("Saved reason: {v0}", v0=result["incomplete_reason"]))
+    if result.get("scope_empty_reason"):
+        print(tr("Empty-scope reason: {v0}", v0=result["scope_empty_reason"]))
+    if result.get("limitations"):
+        print(tr("Content limitations (not claimed as text review): {v0}",
+                 v0=json.dumps(result["limitations"], ensure_ascii=False)))
+    print(tr("Full no-review records: {v0}", v0=str(Path(sys.argv[1]).resolve())))
+elif result["status"] in {"incomplete", "running", "paused", "interrupted", "stalled"}:
     print(tr("Review incomplete: {v0}", v0=result.get("incomplete_reason") or result.get("summary", "")))
+    if result["status"] == "stalled":
+        print("Review temporarily stopped; progress is saved and the review is not complete.")
+    # 暂缓可以与另一位仍运行或真实故障并存；按各路写回，不让整体状态遮掉某一侧诊断。
+    for name, stage in result.get("stages", {}).items():
+        print("Stage " + name + ": " + stage["status"] + ("; " + stage["reason"] if stage.get("reason") else ""))
+    for name, details in result.get("stage_diagnostics", {}).items():
+        print("Reviewer diagnostics " + name + ": " + json.dumps(details, ensure_ascii=False))
+    print("Full review diagnostics: " + str(Path(sys.argv[1]).resolve()))
 elif result["status"] == "issues":
     print(tr("Findings remain unresolved."))
 findings = result["findings"]

@@ -75,7 +75,7 @@ class SetupSourceTests(unittest.TestCase):
         workflow = local / "engine/workflow.md"
         workflow.write_bytes(workflow.read_bytes() + b"\nSelected alternate factory release.\n")
         release = setup_fixture.publish_factory(self, local, "selected source with distinct current")
-        expected = {directory: self.directory_state(local / directory)
+        expected = {directory: setup_fixture.without_tests(self.directory_state(local / directory))
                     for directory in ("engine", "initial", "current")}
         marker.write_bytes(b"dirty local source is not the selected release\n")
         self.install(source=local)

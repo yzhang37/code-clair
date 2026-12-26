@@ -43,7 +43,7 @@ class RepairFlowTests(unittest.TestCase):
     def assert_factory_release(self, target, revision="HEAD"):
         for directory in ("engine", "initial"):
             self.assertEqual(self.file_bytes(target / ".clarity" / directory),
-                             self.committed_files(directory, revision))
+                             fixture.without_tests(self.committed_files(directory, revision)))
 
     def test_partial_factory_defaults_to_update_without_tracking_or_business_index_changes(self):
         self.prepare_business_changes()
@@ -170,6 +170,9 @@ class RepairFlowTests(unittest.TestCase):
         self.assertIn(".clarity/engine/runner/review.py", self.run_command(["make", "-n", "review"], cwd=target).stdout)
 
     def test_program_recovery_preserves_model_preferences_and_previous_rule_adoption(self):
+        # TODO: 将整份配置保全断言拆出执行文件定位的迁移验收，验证程序恢复后默认 Agent 使用当次 PATH 而不是旧绝对路径。
+        # 当前通过 codex_bin=sys.executable 准备不启动的占位配置，只证明已有字段被复制；不能把它视为用户全局 Codex 已被正确选择。
+        # 后续需核对存量值来源及调用意图，继续保留模型偏好和正式规则原文，不借定位迁移重新采用资料。
         self.launch(self.host, "\n")
         rule = self.host / ".clarity/current/rules.md"
         rule.write_bytes(b"adopted project standard\n")

@@ -14,6 +14,7 @@ import re
 import time
 
 from model_common import ModelFailure
+from agent_choice import use_agent
 from model import ADAPTER_FILES, agent_settings, create_model, model_config
 from rules_report import emit, finish_report, prepare_report, sample_result, save_report
 
@@ -284,10 +285,16 @@ def audit_schema():
 
 
 def quote_valid(text, line, quote):
-    """quote_valid() 只验证原文引用，不把引用存在当作语义正确。"""
+    """quote_valid() 只验证原文引用，不把引用存在当作语义正确。
+
+    引用从指定行开始，可以连续跨到后面几行；跳行、改字或行号不符都不算原文。
+    """
     lines = text.splitlines()
-    return (isinstance(line, int) and not isinstance(line, bool) and 1 <= line <= len(lines)
-            and isinstance(quote, str) and bool(quote.strip()) and quote in lines[line - 1])
+    if (not isinstance(line, int) or isinstance(line, bool) or not 1 <= line <= len(lines)
+            or not isinstance(quote, str) or not quote.strip()):
+        return False
+    start = "\n".join(lines[line - 1:]).find(quote)
+    return 0 <= start < len(lines[line - 1])
 
 
 def validate_prediction(output, snapshot, sample, rules):
@@ -334,7 +341,7 @@ def validate_audit(output, snapshot, case_id, group, document):
     return output
 
 
-def check_rules(repo, config_path, state):
+def check_rules(repo, config_path, state, agent):
     """check_rules() 先隐藏答案独立判定，再比较预期并另行核对理由，全程只读 fixtures。
 
     完成后再次读取所有材料，输入变化使本次结果未完成；不更新正式规则、Git 索引或代码审核状态。
@@ -353,6 +360,7 @@ def check_rules(repo, config_path, state):
         config = json.loads(config_bytes) if config_bytes is not None else {}
         if not isinstance(config, dict):
             raise CheckIncomplete(tr('Model configuration must be a JSON object'))
+        config = use_agent(config, agent)
         prompt = prompt_path.read_text()
         protocol = Path(__file__).read_bytes()
         adapter = {name: (Path(__file__).parent / name).read_bytes() for name in ADAPTER_FILES}

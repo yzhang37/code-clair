@@ -1,0 +1,86 @@
+{
+  "principles": {
+    "generic": [
+      "规则和案例写的是一类问题，不是一次事故",
+      "反例：改写 Acme 登录的注释时",
+      "正例：改写说明时，原来仍然成立"
+    ],
+    "one-file": [
+      "同一个判断只放在一个案例文件里",
+      "反例：一份案例检查“补充数值后",
+      "正例：两组对照放进同一份案例"
+    ],
+    "no-business-design": [
+      "考写代码和写注释的通用规范，不规定某项业务怎么设计",
+      "反例：一条规则要求“保存失败时",
+      "正例：函数做到一半失败时"
+    ]
+  },
+  "metacases": {
+    "product-names-in-case": {
+      "principle": "generic",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "same-case-without-names": {
+      "principle": "generic",
+      "material": "cases",
+      "expect": "accept"
+    },
+    "name-decides-the-answer": {
+      "principle": "generic",
+      "material": "cases",
+      "expect": "accept"
+    },
+    "rule-for-one-product": {
+      "principle": "generic",
+      "material": "rules",
+      "expect": "reject"
+    },
+    "rule-for-own-business": {
+      "principle": "generic",
+      "material": "rules",
+      "expect": "accept"
+    },
+    "one-question-in-three-files": {
+      "principle": "one-file",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "same-question-missing-unit": {
+      "principle": "one-file",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "same-question-error-without-next-step": {
+      "principle": "one-file",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "different-questions": {
+      "principle": "one-file",
+      "material": "cases",
+      "expect": "accept"
+    },
+    "business-design-in-case": {
+      "principle": "no-business-design",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "business-design-in-rule": {
+      "principle": "no-business-design",
+      "material": "rules",
+      "expect": "reject"
+    },
+    "business-design-unseen": {
+      "principle": "no-business-design",
+      "material": "cases",
+      "expect": "reject"
+    },
+    "general-question-with-business-background": {
+      "principle": "no-business-design",
+      "material": "cases",
+      "expect": "accept"
+    }
+  }
+}

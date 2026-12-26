@@ -4,6 +4,7 @@
 测试只运行安装管理命令；即使准备已有审核配置，也只使用不会被调用的本地占位程序。
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -44,6 +45,11 @@ def publish_factory(test, directory, message):
     return test.git(directory, "rev-parse", "HEAD")
 
 
+def without_tests(files):
+    """without_tests() 从原厂文件里去掉测试，得到用户应当装到的样子；测试只留在原厂仓库。"""
+    return {name: value for name, value in files.items() if not Path(name).match("test_*.py")}
+
+
 class SidecarSetupTests(unittest.TestCase):
     """SidecarSetupTests() 使每项安装实验拥有独立原厂历史和宿主，不接触真实项目。"""
 
@@ -56,7 +62,7 @@ class SidecarSetupTests(unittest.TestCase):
                         ignore=shutil.ignore_patterns(".git", "__pycache__", ".DS_Store", "*.pyc"))
         self.environment = {key: value for key, value in os.environ.items()
                             if not key.startswith("GIT_")
-                            and key not in {"CODEX_API_KEY", "OPENAI_API_KEY"}}
+                            and key not in {"CODEX_API_KEY", "OPENAI_API_KEY", "CLAIR_AGENT"}}
         self.environment.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                                  "GIT_TERMINAL_PROMPT": "0", "PYTHONDONTWRITEBYTECODE": "1",
                                  "CODEX_HOME": str(self.root / "unused-codex-home")})
@@ -127,7 +133,7 @@ class SidecarSetupTests(unittest.TestCase):
         self.assertTrue((sidecar / "engine/runner/review.py").is_file())
         for directory in ("engine", "initial", "current"):
             self.assertEqual(self.directory_state(sidecar / directory),
-                             self.directory_state(self.source / directory))
+                             without_tests(self.directory_state(self.source / directory)))
         self.assertIn(b".clarity/engine/runner/review.py", (sidecar / "Makefile").read_bytes())
         self.assertIn(b"include .clarity/Makefile", (self.host / "Makefile").read_bytes())
         installation = self.manifest()
@@ -144,7 +150,7 @@ class SidecarSetupTests(unittest.TestCase):
         marker.write_bytes("已提交发行资料\r\n".encode("utf-8"))
         marker.chmod(0o755)
         release = self.commit("release with current seed marker")
-        expected = {directory: self.directory_state(self.source / directory)
+        expected = {directory: without_tests(self.directory_state(self.source / directory))
                     for directory in ("engine", "initial", "current")}
         marker.write_bytes(b"uncommitted upstream current must not be installed\n")
         (self.source / "current/untracked-note.txt").write_bytes(b"untracked upstream file\n")
@@ -214,7 +220,7 @@ class SidecarSetupTests(unittest.TestCase):
                 self.assertEqual(self.directory_state(current), expected)
                 for directory in ("engine", "initial"):
                     self.assertEqual(self.directory_state(sidecar / directory),
-                                     self.directory_state(self.source / directory))
+                                     without_tests(self.directory_state(self.source / directory)))
 
     def test_reinstall_preserves_current_and_two_hosts_keep_separate_materials(self):
         self.install()
@@ -250,6 +256,21 @@ class SidecarSetupTests(unittest.TestCase):
         self.assertEqual(current.read_bytes(), b"Host-owned rules survive every update.\n")
         self.assertEqual(self.directory_state(current.parent), expected_current)
         self.assertEqual(self.manifest()["commit"], latest)
+
+    def test_update_removes_test_files_an_older_version_installed(self):
+        """旧版会把测试一起装过去，安装记录里也有它们；更新要能认出并删掉，不能因此报错。"""
+        self.install()
+        record = self.host / ".git/clarity/installation.json"
+        manifest = json.loads(record.read_text())
+        shipped = next(self.source.glob("engine/runner/test_*.py"))
+        name = shipped.relative_to(self.source).as_posix()
+        shutil.copy2(shipped, self.host / ".clarity" / name)
+        manifest["files"][name] = {**manifest["files"]["setup.py"], "sha256": hashlib.sha256(shipped.read_bytes()).hexdigest()}
+        record.write_text(json.dumps(manifest))
+        self.commit("next release")
+        self.update()
+        self.assertFalse((self.host / ".clarity" / name).exists())
+        self.assertNotIn(name, self.manifest()["files"])
 
     def test_update_rejects_locally_edited_factory_files_without_partial_deployment(self):
         self.install()
@@ -427,9 +448,15 @@ class SidecarSetupTests(unittest.TestCase):
             return real_write(path, value)
 
         with patch.object(setup, "write_file", side_effect=fail_second_write):
-            with self.assertRaisesRegex(OSError, "injected installation write failure"):
+            with self.assertRaisesRegex(setup.SetupError, "injected installation write failure") as raised:
                 setup.apply_transaction(state, changes)
-        self.assertGreater(calls, 2)
+        self.assertIsInstance(raised.exception.original_error, OSError)
+        self.assertIs(raised.exception.__cause__, raised.exception.original_error)
+        self.assertTrue(raised.exception.recovery_report["rollback_verified"])
+        self.assertEqual(calls, 2)
+        self.assertTrue(all(target["verified"] for target in raised.exception.recovery_report["targets"]))
+        self.assertTrue(any(action["action"] == "restore_file" and action["status"] == "not_needed"
+                            for action in raised.exception.recovery_report["actions"]))
         self.assertEqual(self.installed_bytes(), before)
         self.assertFalse(new_directory.exists())
         self.assertEqual(list(state.glob("install-backup-*")), [])

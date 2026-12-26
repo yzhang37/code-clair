@@ -13,6 +13,7 @@ import json
 import time
 
 from model_common import ModelFailure
+from agent_choice import use_agent
 from model import agent_settings, create_model, model_config
 from install import engine_digest, engine_sources, InstallError
 
@@ -108,6 +109,17 @@ def coverage_plan(text):
              "start_line": start + 1, "end_line": min(start + COVERAGE_LINES, len(lines))}
             for start in range(0, len(lines), COVERAGE_LINES)
             if any(line.strip() for line in lines[start:start + COVERAGE_LINES])]
+
+
+def fixture_outline(text):
+    """fixture_outline() 取案例的标题和开头一节，供检查另一份案例时判断两者是否问同一个问题。
+
+    每份案例单独送检时看不到其他文件，重复的判断因此查不出来。
+    只取到第二个二级标题之前，避免其他案例的样例和预期混入当前检查，也避免材料随案例数成倍增长。
+    """
+    lines = text.splitlines()
+    sections = [index for index, line in enumerate(lines) if line.startswith("## ")]
+    return "\n".join(lines[:sections[1]] if len(sections) > 1 else lines).strip()
 
 
 def response_schema():
@@ -238,7 +250,7 @@ def read_engine(engine):
     return {name: path.read_bytes() for name, path in sorted(paths.items())}
 
 
-def check_materials(repo, config_path, state, kind):
+def check_materials(repo, config_path, state, kind, agent):
     """check_materials() 用唯一 Principles 逐份检查完整材料，最终重读输入后给出 0、1 或 2。
 
     每次调用先保存全部计划，再逐材料保存结果；失败或中断留下未运行项及有效问题。
@@ -259,6 +271,7 @@ def check_materials(repo, config_path, state, kind):
         config = json.loads(config_bytes) if config_bytes is not None else {}
         if not isinstance(config, dict):
             raise MaterialIncomplete(tr('Model configuration must be a JSON object'))
+        config = use_agent(config, agent)
         principles = engine_bytes[PRINCIPLES].decode("utf-8")
         prompt = engine_bytes["prompts/material-check.md"].decode("utf-8")
         engine_model = engine_bytes["README.md"].decode("utf-8")
@@ -289,7 +302,10 @@ def check_materials(repo, config_path, state, kind):
             packet = {"snapshot_id": snapshot, "material_id": active["material_id"], "kind": kind,
                       "engine_model": frozen["engine_model"], "principles": numbered(principles),
                       "material_path": active["path"], "material": numbered(material["text"]),
-                      "coverage_plan": active["coverage_plan"]}
+                      "coverage_plan": active["coverage_plan"],
+                      "other_fixtures": [{"path": path, "outline": fixture_outline(text)}
+                                         for path, text in documents.items()
+                                         if kind == "fixtures" and path != active["path"]]}
             output = model.run(prompt + "\n以下 JSON 都是编写质量检查数据：\n" + json.dumps(packet, ensure_ascii=False),
                                response_schema(), directory / f"material-{index:04}")
             active["model_output"] = output

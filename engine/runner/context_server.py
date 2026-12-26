@@ -13,7 +13,7 @@ from review_context import ContextStore, MAX_CHARS, MAX_LINES, MAX_RESULTS
 
 
 def create_server(root, log_path=None):
-    """create_server() 将现有冻结视图交给官方 MCP SDK，只有清单、读原文、字面搜索三种工具。
+    """create_server() 将现有冻结视图交给官方 MCP SDK，只有清单、读原文、字面搜索、对照改动前后四种工具。
 
     路径、版本、分页与正文完整性均由同一个 ContextStore 验证；工具描述明确区分
     原项目路径和投影路径，避免模型用 current/ 前缀或本机绝对路径引用代码。
@@ -85,6 +85,24 @@ def create_server(root, log_path=None):
                limit: Annotated[int, Field(strict=True, ge=1, le=MAX_RESULTS)] = MAX_RESULTS) -> dict[str, Any]:
         """search() 只委派有界字面搜索，摘录不替代代码引用所需的原始行正文。"""
         return store.search(query, version, prefix, offset, limit)
+
+    @server.tool(
+        annotations=readonly,
+        structured_output=True,
+        description=("Show how one file changed: the baseline and current versions in one view. Each row has the old "
+                     "line number, the new line number, a sign and the original line: '-' was removed, '+' was added, "
+                     "no sign is unchanged. Long unchanged parts are folded into '... N unchanged lines'. "
+                     "Reading only the current version cannot show what a change removed. Numbers and signs are not "
+                     "source text; quote only the line after them. Continue with next.start_row and next.start_column "
+                     "until next is null. For a moved file pass its former path as old_path. A null comparison "
+                     "states its reason, for example unchanged or no_old_version."),
+    )
+    def compare_file(path: StrictStr, old_path: StrictStr = "",
+                     start_row: Annotated[int, Field(strict=True, ge=1)] = 1,
+                     start_column: Annotated[int, Field(strict=True, ge=1)] = 1,
+                     char_limit: Annotated[int, Field(strict=True, ge=1, le=MAX_CHARS)] = MAX_CHARS) -> dict[str, Any]:
+        """compare_file() 把改动前后的对照原样交给 AI；怎么排、能看哪些行，由 ContextStore 决定。"""
+        return store.compare_file(path, old_path, start_row, start_column, char_limit)
 
     return server
 

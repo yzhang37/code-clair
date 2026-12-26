@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
@@ -523,80 +524,439 @@ def installed_files(sidecar: Path, manifest: dict) -> dict:
     return files
 
 
-def write_file(path: Path, value: tuple[bytes, int]) -> None:
-    """write_file() 用同目录临时文件替换单份正文，避免正常读者取得半份文件。"""
+def write_file(path: Path, value: tuple[bytes, int]) -> dict:
+    """write_file() 原子替换单份正文并返回本次暂存文件的身份，供失败恢复识别自己的写入。
+
+    替换自身抛错时也尽量把已准备身份附到原异常，调用方仍须回读，不能把尝试当作写入成功。
+    """
     content, mode = value
     descriptor, temporary_name = tempfile.mkstemp(prefix=".clarity-", dir=path.parent)
     temporary = Path(temporary_name)
+    prepared = None
     try:
         with os.fdopen(descriptor, "wb") as output:
             output.write(content)
         temporary.chmod(mode)
+        info = temporary.lstat()
+        prepared = {"exists": True, "identity": [info.st_dev, info.st_ino],
+                    "mode": mode, "sha256": hashlib.sha256(content).hexdigest()}
+        os.replace(temporary, path)
+        return prepared
+    except BaseException as error:
+        error.install_written_state = prepared
+        try:
+            temporary.unlink(missing_ok=True)
+        except BaseException as cleanup_error:
+            error.install_temporary_cleanup_error = cleanup_error
+        raise
+
+
+def _recovery_text(value, limit=None) -> str:
+    """_recovery_text() 为独立 bootstrap 的诊断脱敏并转义控制字符，不依赖尚未下载的引擎。
+
+    磁盘证据不截断相关原因，终端摘要才限长；自由文本脱敏不能识别任意秘密或个人信息。
+    """
+    try:
+        text = str(value)
+    except BaseException:
+        text = "Message unavailable for " + type(value).__name__
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(text, object_pairs_hook=lambda pairs: {"__json_object_pairs__": pairs})
+            if isinstance(parsed, (dict, list)):
+                # bootstrap 还没有引擎可导入；这里就地保护异常 JSON 中的环境/认证容器，pairs 保留重复键证据。
+                # 转换前缀声明这不是逐字原答，并阻止同一条原因在后续安全保存时反复包装。
+                def redact(node):
+                    if isinstance(node, dict):
+                        return {"__json_object_pairs__": [[key,
+                            "[OMITTED authentication/environment container]" if re.fullmatch(r"(?i)env|environment|environ|authentication|credentials", key) else
+                            "[REDACTED]" if re.search(r"(?i)password|passwd|pwd|secret|token|authorization|api[_-]?key|connection[_-]?string", key) else
+                            redact(item)] for key, item in node["__json_object_pairs__"]]}
+                    if isinstance(node, list):
+                        return [redact(item) for item in node]
+                    return _recovery_text(node) if isinstance(node, str) else node
+                text = "[redacted JSON container] " + json.dumps(redact(parsed), ensure_ascii=False)
+        except (ValueError, TypeError):
+            pass
+        except RecursionError:
+            # 消息嵌套太深也属于诊断限制；安全省略，不能让解析故障跳过后面的独立恢复或替换原安装异常。
+            text = "[JSON diagnostic view unavailable: RecursionError; content omitted]"
+    text = re.sub(r"(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+                  "[REDACTED PRIVATE KEY]", text)
+    text = re.sub(r"(?i)(--(?:password|token|api-key|secret)(?:\s+|=))[^\s,;]+", r"\1[REDACTED]", text)
+    text = re.sub(r"\b[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[REDACTED EMAIL]", text)
+    text = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", text)
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+:[^\s/@]+@", r"\1[REDACTED]@", text)
+    text = re.sub(
+        r'''(?ix)(["']?\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|token|client[_-]?secret|authorization|connection[_-]?string|aws[_-]?(?:secret[_-]?access[_-]?key|session[_-]?token|access[_-]?key[_-]?id))["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&}]+)''',
+        r"\1[REDACTED]", text)
+    text = re.sub(r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})\b", "[REDACTED]", text)
+    text = "".join(f"\\u{ord(char):04x}" if ord(char) < 32 or 127 <= ord(char) <= 159 else char for char in text)
+    return text if limit is None or len(text) <= limit else text[:limit] + "... [truncated]"
+
+
+def _recovery_error(error, seen=None, *, depth=0) -> dict:
+    """_recovery_error() 采集相关异常事实，诊断自身故障不能跳过独立恢复或覆盖原安装异常。
+
+    通常保留原因、代码位置及脱敏 notes；极深异常树或字段提取失败明确省略，原异常对象仍由调用方交付。
+    """
+    try:
+        # 32层只限制诊断嵌套，不限制回退动作；超出时保留类型和省略事实，避免采集/JSON保存耗尽调用栈。
+        if depth >= 32:
+            return {"type": type(error).__name__, "details_omitted": True,
+                    "reason": "Exception diagnostics exceeded safe nesting depth (32); further details omitted."}
+        return _recovery_error_details(error, seen, depth)
+    except BaseException as diagnostic_error:
+        # 不递归诊断此失败，也不回显未知异常正文；保留安全类型，让后续文件/引擎保护仍能继续。
+        return {"type": type(error).__name__, "details_omitted": True,
+                "diagnostic_error_type": type(diagnostic_error).__name__,
+                "reason": "Exception details could not be collected; original installation error is preserved."}
+
+
+def _recovery_error_details(error, seen, depth) -> dict:
+    """_recovery_error_details() 提取正常异常树，递归必须经受保护的入口，不记录局部变量或源码正文。"""
+    seen = set() if seen is None else seen
+    if id(error) in seen:
+        return {"type": type(error).__name__, "cycle": True}
+    seen.add(id(error))
+    frames, current = [], error.__traceback__
+    while current is not None:
+        frames.append({"file": _recovery_text(current.tb_frame.f_code.co_filename), "line": current.tb_lineno,
+                       "function": _recovery_text(current.tb_frame.f_code.co_name)})
+        current = current.tb_next
+    result = {"type": type(error).__name__, "message": _recovery_text(error),
+              "frames": frames, "suppress_context": error.__suppress_context__}
+    for name, related in (("cause", error.__cause__), ("context", error.__context__),
+                          ("temporary_cleanup_error", getattr(error, "install_temporary_cleanup_error", None))):
+        if related is not None:
+            result[name] = _recovery_error(related, seen, depth=depth + 1)
+    if getattr(error, "__notes__", None):
+        result["notes"] = [_recovery_text(note) for note in error.__notes__]
+    if isinstance(getattr(error, "exceptions", None), tuple):
+        result["exceptions"] = [_recovery_error(item, seen, depth=depth + 1) for item in error.exceptions
+                                if isinstance(item, BaseException)]
+    return result
+
+
+def _report_setup_error(error, message="Clarity installation/update did not complete: ") -> None:
+    """_report_setup_error() 输出安全英文失败摘要，终端故障不覆盖原始安装或恢复事实。"""
+    try:
+        print(message + _recovery_text(error, 8000), file=sys.stderr)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _recovery_save(path: Path, report: dict) -> None:
+    """_recovery_save() 将恢复步骤原子保存为仅当前用户可读的记录，写失败交由调用方决定停止或保全。"""
+    descriptor, name = tempfile.mkstemp(prefix=".recovery-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(encoded(report))
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def apply_transaction(state: Path, changes: dict[Path, tuple[bytes, int] | None]) -> None:
-    """apply_transaction() 先保存全部原文再替换文件；异常时恢复已触及的文件和新建目录。
+def _recovery_event(backup: Path, report: dict, action: str, target, status: str, *, strict=False, **facts) -> None:
+    """_recovery_event() 关联一次真实尝试和结果；恢复中的诊断故障留证后继续独立保护动作。"""
+    report["actions"].append({"time": datetime.now(timezone.utc).isoformat(), "action": action,
+                              "target": _recovery_text(target), "status": status, **facts})
+    try:
+        _recovery_save(backup / "recovery.json", report)
+    except BaseException as error:
+        report["diagnostic_errors"].append(_recovery_error(error))
+        if strict:
+            raise
 
-    多份文件不是一次文件系统原子切换，因此先持有审核共用锁；独立质量检查仍会自行核对输入变化。
-    回滚失败保留磁盘备份，强制终止后的残留也要求人工核对，不把旧锁按年龄自动删除。
+
+def _recovery_parents(path: Path) -> dict:
+    """_recovery_parents() 记录现有父目录身份，避免恢复时沿被换掉的目录写入其他位置。"""
+    safe_parents(path)
+    result = {}
+    for parent in path.parents:
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise SetupError("Recovery parent is not a regular directory: " + str(parent))
+        result[str(parent)] = [info.st_dev, info.st_ino]
+    return result
+
+
+def _recovery_check_parents(parents: dict) -> None:
+    """_recovery_check_parents() 逐项核对此前存在的目录，缺失、链接或身份变化均停止该项写入。"""
+    for name, identity in parents.items():
+        path = Path(name)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != identity:
+            raise SetupError("Recovery parent identity changed: " + str(path))
+
+
+def _recovery_file(path: Path) -> tuple[tuple[bytes, int] | None, dict]:
+    """_recovery_file() 同时取得文件正文、权限及身份，读取期间变化或非普通文件均不猜成原态。"""
+    safe_parents(path)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None, {"exists": False}
+    value = read_file(path)
+    after = path.lstat()
+    if (value is None or not stat.S_ISREG(before.st_mode)
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        raise SetupError("File changed while reading recovery state: " + str(path))
+    return value, {"exists": True, "identity": [after.st_dev, after.st_ino], **fingerprint(value)}
+
+
+def _recovery_finish(state: Path, backup: Path, report: dict) -> tuple[Path | None, bool]:
+    """_recovery_finish() 先另存失败诊断，只有原态逐项核实且记录可交付时才清理已无用备份。
+
+    未核实、诊断失败或清理失败都保留现场，残留仍由原 installation_lock() 拒绝忽略。
     """
-    originals = {}
+    diagnostic = None
+    report["backup_retained"] = True
+    try:
+        directory = state / "install-diagnostics"
+        safe_parents(directory / "record.json")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+        candidate = directory / (backup.name + ".json")
+        _recovery_save(candidate, report)
+        diagnostic = candidate
+    except BaseException as error:
+        report["diagnostic_errors"].append(_recovery_error(error))
+    if report.get("rollback_verified") and diagnostic is not None and not report["diagnostic_errors"]:
+        try:
+            shutil.rmtree(backup)
+            report["backup_retained"] = False
+            report["actions"].append({"action": "cleanup_backup", "target": str(backup), "status": "succeeded"})
+        except BaseException as error:
+            report["backup_retained"] = os.path.lexists(backup)
+            report["actions"].append({"action": "cleanup_backup", "target": str(backup), "status": "failed",
+                                      "error": _recovery_error(error)})
+    try:
+        backup.lstat()
+        report["backup_state"] = "present"
+    except FileNotFoundError:
+        report["backup_state"] = "absent"
+    except BaseException as error:
+        report["backup_state"] = "unknown"
+        report["diagnostic_errors"].append(_recovery_error(error))
+    report["backup_retained"] = report["backup_state"] != "absent"
+    if report["backup_retained"]:
+        _recovery_event(backup, report, "retain_backup", backup, "retained",
+                        observed_state=report["backup_state"])
+    if diagnostic is not None:
+        try:
+            _recovery_save(diagnostic, report)
+        except BaseException as error:
+            report["diagnostic_errors"].append(_recovery_error(error))
+    if diagnostic is None:
+        try:
+            candidate = backup / "recovery.json"
+            diagnostic = candidate if candidate.is_file() else None
+        except BaseException as error:
+            report["diagnostic_errors"].append(_recovery_error(error))
+    return diagnostic, report["backup_retained"]
+
+
+def apply_transaction(state: Path, changes: dict[Path, tuple[bytes, int] | None]) -> None:
+    """apply_transaction() 保全本次 changes 的原字节、权限、缺席及身份后逐项写入，并回读安装结果。
+
+    宿主 sidecar 主安装和升级在此交付，不调用 runner/install.py 的整目录激活路径。
+    调用方持有 installation_lock()，本层只检查本次文件及父目录，不扫描或复制宿主业务项目。
+    安装失败后每项独立核对身份、恢复并回读；未知或冲突不覆盖，仍继续其他无依赖保护。
+    原异常、各次恢复及保留位置通过 SetupError 交付，失败诊断独立保留，未核实材料不清理。
+    多文件替换不是整体原子事务；锁也不能禁止其他本机程序写入，不提供断电持久性保证。
+    主要开销是本次新旧文件的读写与散列，随这些文件及正文总量增长。
+    每次步骤会改写累计诊断，额外成本为步骤数乘当时记录大小；本层不把这项持久化成本算成单次写入。
+    """
+    originals, original_states, parents = {}, {}, {}
     for path, value in changes.items():
-        safe_parents(path)
-        original = read_file(path)
+        original, snapshot = _recovery_file(path)
         if original != value:
-            originals[path] = original
+            originals[path], original_states[path] = original, snapshot
+            parents[path] = _recovery_parents(path)
     if not originals:
         return
+    initial_parents = dict(parents)
     backup = Path(tempfile.mkdtemp(prefix="install-backup-", dir=state))
-    records = []
-    for index, (path, original) in enumerate(originals.items()):
-        records.append({"path": str(path), "backup": str(index) if original is not None else None,
-                        "mode": original[1] if original is not None else None})
-        if original is not None:
-            (backup / str(index)).write_bytes(original[0])
-    (backup / "files.json").write_bytes(encoded({"files": records}))
-    touched = []
-    created_directories = []
+    report = {"version": 1, "kind": "sidecar_file_installation", "backup_directory": str(backup),
+              "actions": [], "diagnostic_errors": [], "targets": [], "rollback_verified": False}
+    touched, created_directories, written_states = [], {}, {}
+    # 文件原子替换会取得新 inode，恢复后核对原 bytes/mode 与本次恢复实际生成的身份，不声称找回已替换的旧 inode。
+    restored_states = dict(original_states)
+    current_path = None
     try:
+        records = []
+        for index, (path, original) in enumerate(originals.items()):
+            records.append({"path": str(path), "backup": str(index) if original is not None else None,
+                            "mode": original[1] if original is not None else None,
+                            "original_state": original_states[path], "parents": parents[path],
+                            "new_backup": "new-" + str(index) if changes[path] is not None else None})
+            for name, content in ((str(index), original), ("new-" + str(index), changes[path])):
+                if content is not None:
+                    destination = backup / name
+                    with destination.open("xb") as output:
+                        destination.chmod(0o600)
+                        output.write(content[0])
+                    if destination.read_bytes() != content[0]:
+                        raise SetupError("Recovery material read-back differs: " + str(destination))
+        manifest = backup / "files.json"
+        with manifest.open("xb") as output:
+            manifest.chmod(0o600)
+            output.write(encoded({"files": records}))
+        # 主路径原有独立磁盘备份和 files.json 继续保留；新内容也在改动前准备，磁盘准备故障不会触及现安装。
+        # Windows Installer 先保存回滚动作与被删除文件，这里只借鉴该顺序，不实现 MSI 的事务或重启协议。
+        # 依据：https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation
+        _recovery_event(backup, report, "prepare_recovery", backup, "succeeded", strict=True)
         for path, original in originals.items():
-            if read_file(path) != original:
-                raise SetupError(tr('File changed during installation: ') + str(path))
-            missing = []
-            parent = path.parent
+            current_path = path
+            _recovery_check_parents(parents[path])
+            if _recovery_file(path)[1] != original_states[path]:
+                raise SetupError("File changed during installation: " + str(path))
+            missing, parent = [], path.parent
             while not parent.exists():
                 missing.append(parent)
                 parent = parent.parent
             for directory in reversed(missing):
+                _recovery_event(backup, report, "create_directory", directory, "started", strict=True)
+                created_directories[directory] = None
                 directory.mkdir()
-                created_directories.append(directory)
+                info = directory.lstat()
+                created_directories[directory] = [info.st_dev, info.st_ino]
+                _recovery_event(backup, report, "create_directory", directory, "succeeded", strict=True)
+            parents[path] = {**parents[path], **{str(directory): identity for directory, identity in created_directories.items()
+                                                if path.is_relative_to(directory)}}
+            _recovery_check_parents(parents[path])
+            _recovery_event(backup, report, "install_file", path, "started", strict=True)
             touched.append(path)
-            if changes[path] is None:
-                path.unlink()
-            else:
-                write_file(path, changes[path])
-        # 安装记录最后写入，但它仍须与所有实际正文一起回读，不能只凭写操作返回成功。
-        for path in originals:
-            if read_file(path) != changes[path]:
-                raise SetupError(tr('Installation read-back differs: ') + str(path))
-    except BaseException as error:
-        try:
-            for path in reversed(touched):
-                original = originals[path]
-                if original is None:
-                    path.unlink(missing_ok=True)
+            try:
+                if changes[path] is None:
+                    path.unlink()
+                    written_states[path] = {"exists": False}
                 else:
-                    write_file(path, original)
-            for directory in reversed(created_directories):
+                    written_states[path] = write_file(path, changes[path])
+            except BaseException as error:
+                written_states[path] = getattr(error, "install_written_state", None)
+                _recovery_event(backup, report, "install_file", path, "failed", error=_recovery_error(error))
+                raise
+            _recovery_event(backup, report, "install_file", path, "succeeded", strict=True,
+                            written_state=written_states[path])
+        # 安装记录即使最后写入，也须和每份实际文件一起核对；身份与正文共同限定本次受控写入。
+        for path in originals:
+            current_path = path
+            _recovery_check_parents(parents[path])
+            value, snapshot = _recovery_file(path)
+            if value != changes[path] or snapshot != written_states[path]:
+                raise SetupError("Installation read-back differs: " + str(path))
+            _recovery_event(backup, report, "verify_installation", path, "verified", strict=True,
+                            observed_state=snapshot)
+    except BaseException as error:
+        report["original_error"] = _recovery_error(error)
+        report["failed_target"] = str(current_path) if current_path else None
+        _recovery_event(backup, report, "installation_failed", current_path or backup, "failed",
+                        error=report["original_error"])
+        # 文件恢复各自有异常边界；某个 hook、配置或正文失败，不能跳过其他不依赖它的保护。
+        # touched 只证明尝试过写入，实际可接受状态还要和原身份或本次暂存身份比较。
+        # 微软自定义回滚只能尝试撤销；这里记录结果，不把尝试等同于恢复保证。
+        # 依据：https://learn.microsoft.com/en-us/windows/win32/msi/rollback-custom-actions
+        for path in reversed(list(originals)):
+            try:
+                _recovery_check_parents(parents[path])
+                _, observed = _recovery_file(path)
+                if observed == original_states[path]:
+                    _recovery_event(backup, report, "restore_file", path, "not_needed",
+                                    reason="Original file state is still present", observed_state=observed)
+                    continue
+                if path not in touched or written_states.get(path) is None or observed != written_states[path]:
+                    _recovery_event(backup, report, "restore_file", path, "skipped",
+                                    reason="Current identity is not a confirmed write of this installation",
+                                    observed_state=observed)
+                    continue
+                _recovery_event(backup, report, "restore_file", path, "started")
+                if originals[path] is None:
+                    path.unlink(missing_ok=True)
+                    restored_states[path] = {"exists": False}
+                else:
+                    try:
+                        restored_states[path] = write_file(path, originals[path])
+                    except BaseException as restore_error:
+                        restored_states[path] = getattr(restore_error, "install_written_state", None)
+                        raise
+                _recovery_event(backup, report, "restore_file", path, "succeeded",
+                                restored_state=restored_states[path])
+            except BaseException as restore_error:
+                _recovery_event(backup, report, "restore_file", path, "failed", error=_recovery_error(restore_error))
+        directories_verified = True
+        for directory, identity in reversed(list(created_directories.items())):
+            try:
+                try:
+                    info = directory.lstat()
+                except FileNotFoundError:
+                    _recovery_event(backup, report, "remove_created_directory", directory, "not_needed",
+                                    reason="Directory creation was attempted and the path is confirmed absent")
+                    continue
+                if identity is None or not stat.S_ISDIR(info.st_mode) or [info.st_dev, info.st_ino] != identity:
+                    raise SetupError("Created directory identity changed; removal skipped: " + str(directory))
+                _recovery_event(backup, report, "remove_created_directory", directory, "started")
+                # rmdir 只删本次仍为空且身份一致的目录；失败保留，不递归删除可能属于别人的内容。
                 directory.rmdir()
-        except BaseException as rollback_error:
-            raise SetupError(tr('Recovery did not complete; original-file backups were retained at: ') + str(backup)) from rollback_error
+                if os.path.lexists(directory):
+                    raise SetupError("Created directory remains after removal: " + str(directory))
+                _recovery_event(backup, report, "remove_created_directory", directory, "verified")
+            except BaseException as directory_error:
+                directories_verified = False
+                _recovery_event(backup, report, "remove_created_directory", directory, "failed",
+                                error=_recovery_error(directory_error))
+        verified = directories_verified
+        for path, original in originals.items():
+            target = {"path": _recovery_text(path), "original_state": original_states[path],
+                      "expected_restored_state": restored_states.get(path), "verified": False}
+            try:
+                # 此处使用最初存在的父目录；本次新建目录已删除属于恢复缺席，不要求它们仍存在。
+                _recovery_check_parents(initial_parents[path])
+                value, snapshot = _recovery_file(path)
+                target["observed_state"] = snapshot
+                target["verified"] = value == original and snapshot == restored_states.get(path)
+                if not target["verified"]:
+                    target["reason"] = "Original bytes, mode, absence or controlled identity were not verified"
+            except BaseException as verify_error:
+                target["error"] = _recovery_error(verify_error)
+                target["reason"] = "Current state is unknown because read-back failed"
+            report["targets"].append(target)
+            verified = verified and target["verified"]
+            _recovery_event(backup, report, "verify_restoration", path,
+                            "verified" if target["verified"] else "unverified", result=target)
+        report["rollback_verified"] = verified
+        # SQLite 完成日志回放后才清除 hot journal；这里只借鉴核实完成后的清理顺序，不提供其断电协议。
+        # 依据：https://www.sqlite.org/atomiccommit.html 的 4.4 和 4.5 节。
+        diagnostic, retained = _recovery_finish(state, backup, report)
+        # Windows 升级将初始错误与各阶段记录关联；这里只保留本次文件安装证据，不照搬其错误码或保留期限。
+        # 依据：https://learn.microsoft.com/en-us/windows/deployment/upgrade/log-files
+        message = ("Installation failed: " + type(error).__name__ + ": " + _recovery_text(error, 2000)
+                   + ("; rollback verified." if verified else "; rollback incomplete or unverified.")
+                   + " Recovery diagnostics: " + (_recovery_text(diagnostic, 2000) if diagnostic else "unavailable")
+                   + (". Recovery backup state is unknown; location: " + _recovery_text(backup, 2000)
+                                  if report.get("backup_state") == "unknown" else ". Original-file backups retained at: " + _recovery_text(backup, 2000) if retained else ". Recovery backup directory is absent.")
+                   + (" Some recovery diagnostics could not be saved." if report["diagnostic_errors"] else ""))
+        failure = SetupError(message)
+        failure.original_error, failure.recovery_report, failure.diagnostic_path = error, report, diagnostic
+        raise failure from error
+    # 只有所有安装目标已回读才清理；清理本身失败不再反向撤销已经核实的安装。
+    try:
         shutil.rmtree(backup)
-        raise error
-    shutil.rmtree(backup)
+    except BaseException as cleanup_error:
+        report["installation_verified"] = True
+        report["original_error"] = _recovery_error(cleanup_error)
+        _recovery_event(backup, report, "cleanup_backup", backup, "failed", error=_recovery_error(cleanup_error))
+        diagnostic, _ = _recovery_finish(state, backup, report)
+        failure = SetupError("Installation verified, but recovery backup cleanup failed. Backups: "
+                             + _recovery_text(backup, 2000) + ". Recovery diagnostics: " + _recovery_text(diagnostic, 2000))
+        failure.original_error, failure.recovery_report, failure.diagnostic_path = cleanup_error, report, diagnostic
+        raise failure from cleanup_error
 
 
 @contextmanager
@@ -648,6 +1008,7 @@ def runtime_changes(state: Path, hooks: Path, staged: Path, manifest: dict | Non
     new_files = {name: read_file(path) for name, path in new.engine_sources(staged / "engine").items()}
     for name in old_files.keys() | new_files.keys():
         changes[runtime / name] = new_files.get(name)
+    # 更新程序不选也不启动 AI，用哪家照旧；旧版记下的程序位置原样留着，由 engine/runner/agent_choice.py 认出并忽略。
     updated_config = {} if fresh else dict(config)
     if fresh or reset_basis or config_file is None:
         for name in ("basis", "basis_hashes", "basis_selections", "basis_source", "basis_snapshot",
@@ -821,7 +1182,9 @@ def install(args: argparse.Namespace) -> dict:
             comparison = release_tools().compare(current, candidate, relation=relation)
             if comparison == "conflict" or (comparison in {"older", "diverged", "unknown"} and args.ref is None):
                 raise SetupError(tr(COMPARISON_MESSAGES[comparison]))
-        files = snapshot(cache, commit)
+        # 测试只留在原厂仓库；旧版装过去的，会当作新版没有的文件删掉。snapshot() 仍取全部文件，认领旧安装时要拿它们逐个比对。
+        files = {name: value for name, value in snapshot(cache, commit).items()
+                 if not PurePosixPath(name).match("test_*.py")}
         required = {"setup.py", "README.md", "initial/rules.md", "initial/cases/case.md",
                     "engine/runner/install.py", "engine/runner/make_integration.py", "engine/runner/commit-msg"}
         if not required.issubset(files):
@@ -967,7 +1330,7 @@ def main(argv: list[str] | None = None) -> int:
         message = ('Clarity version query did not complete: ' if getattr(args, "show_version", False)
                    else 'Clarity update check did not complete: ' if getattr(args, "check_version", False)
                    else 'Clarity installation/update did not complete: ')
-        print(tr(message) + tr(str(error)), file=sys.stderr)
+        _report_setup_error(error, message)
         return 2
 
 
@@ -976,7 +1339,7 @@ def deliver(args: argparse.Namespace) -> int:
     try:
         record = install(args)
     except (SetupError, OSError, ValueError, KeyError, TypeError, ImportError) as error:
-        print(tr('Clarity installation/update did not complete: ') + tr(str(error)), file=sys.stderr)
+        _report_setup_error(error)
         return 2
     print(tr('Clarity installed at: ') + record["worktree_root"] + "/.clarity")
     print(tr('Upstream source: ') + record["source"])
